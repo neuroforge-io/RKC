@@ -67,6 +67,25 @@ func (result Result) Cleanup() error {
 	return result.cleanup()
 }
 
+// OpenLocal resolves an existing directory only; it never tries remote acquisition.
+func OpenLocal(source string) (Result, error) {
+	if strings.TrimSpace(source) == "" {
+		source = "."
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return Result{}, fmt.Errorf("inspect local repository: %w", err)
+	}
+	if !info.IsDir() {
+		return Result{}, errors.New("local repository source is not a directory")
+	}
+	root, err := filepath.Abs(source)
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve local repository: %w", err)
+	}
+	return Result{Kind: KindLocal, Root: root}, nil
+}
+
 // Open resolves a local directory in place or clones an admitted HTTPS/SSH Git
 // source (or an explicitly enabled file URL) without hooks, filters, prompting,
 // LFS smudging, or project execution. Failed temporary acquisitions are removed

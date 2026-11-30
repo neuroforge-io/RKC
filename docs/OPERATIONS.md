@@ -417,3 +417,31 @@ _RKC is open source, published and maintained by **NeuroForgeIO**, under the
 contributors. Redistributed
 works must preserve applicable license and `NOTICE` terms. Third-party materials
 retain their own licenses and ownership._
+
+### Local static scans without user-systemd
+
+For a one-off atlas on a constrained machine, use the explicit local-static
+profile. Put the selector first, and provide an already materialised directory:
+
+```sh
+rkc scan --local-static --no-cache --runs-dir /path/to/private-runs \
+  --out /path/to/new-atlas /path/to/local-repository
+rkc check --coverage /path/to/new-atlas/coverage.json
+rkc context --dir /path/to/new-atlas "your query"
+```
+
+This uses the regular deterministic inventory, built-in extractors, atlas
+publisher and context index. Git metadata, Python AST, remote acquisition,
+SCIP generation and external evidence imports are unavailable in this mode.
+Python files are still inventoried and searchable by path, but the mode does not
+claim Python syntax or semantic coverage. Secret scanning and redaction
+remain enabled. Existing systemd admission for ordinary scans, external
+workers, services and background work is unchanged; there is no automatic
+retry in a less constrained profile.
+
+The profile checks the configured priority and host-memory admission before
+work, limits Go execution to at most two simultaneously executing logical processors, and applies path
+and byte ceilings. Its 512 MiB Go memory target is soft, and its two-minute
+deadline is cooperative. These do not replace a hard kernel resource ceiling
+or isolate the parser from hostile input. Use the guarded workflow when your
+operator requires those guarantees.

@@ -31,6 +31,9 @@ import (
 func runScan(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(args) > 0 && args[0] == "--local-static" {
+		return runLocalStaticScan(ctx, args[1:])
+	}
 	return runDirectCommandWithAdmission(ctx, "scan", args, runScanContext)
 }
 
@@ -38,11 +41,18 @@ func runScanContext(ctx context.Context, args []string) (resultErr error) {
 	return runScanWithSource(ctx, args, nil)
 }
 
-func runScanWithSource(ctx context.Context, args []string, importedSource *guiSourceProvenance) (resultErr error) {
+func runScanWithSource(ctx context.Context, args []string, importedSource *guiSourceProvenance) error {
+	return runScanProfile(ctx, args, importedSource, false)
+}
+
+func runScanProfile(ctx context.Context, args []string, importedSource *guiSourceProvenance, localStatic bool) (resultErr error) {
 	if err := scanCancellation(ctx); err != nil {
 		return err
 	}
 	configPath := discoverFlagValue(args, "config")
+	if localStatic && configPath != "" {
+		return errors.New("--local-static uses built-in configuration; --config is unavailable")
+	}
 	cfg, err := loadConfiguration(configPath)
 	if err != nil {
 		return err
@@ -51,6 +61,21 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	if !localStatic {
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "Usage: rkc scan [--local-static] [options] <repository>")
+			fmt.Fprintln(fs.Output(), "Use --local-static as the first option for bounded local source indexing without external helpers.")
+			fs.PrintDefaults()
+		}
+	}
+	workersDefault, memoryDefault := 4, int64(2048)
+	if localStatic {
+		workersDefault, memoryDefault = staticMaxWorkers, staticMaxMemoryMiB
+		cfg.Inventory.MaxFiles = staticMaxFiles
+		cfg.Inventory.MaxRepositoryBytes = staticMaxRepositoryBytes
+		cfg.Inventory.MaxFileBytes = min(cfg.Inventory.MaxFileBytes, staticMaxFileBytes)
+		cfg.Inventory.MaxTextBytes = min(cfg.Inventory.MaxTextBytes, staticMaxTextBytes)
+	}
 	configFlag := fs.String("config", configPath, "JSON configuration file; omitted uses built-in defaults")
 	out := fs.String("out", cfg.Workspace.Output, "generated output directory")
 	stateDir := fs.String("state-dir", cfg.Exports.SnapshotStore, "optional immutable snapshot store directory")
@@ -58,8 +83,8 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 	cacheDir := fs.String("cache-dir", defaultStageCacheDirectory(), "verified incremental stage cache directory outside the scanned repository")
 	runsDir := fs.String("runs-dir", defaultRunsDirectory, "owner-only scheduler run journal directory outside the scanned repository")
 	noCache := fs.Bool("no-cache", !cfg.Analysis.Incremental, "disable stage cache reads and writes for this clean scan")
-	stageWorkers := fs.Int("stage-workers", 4, "maximum concurrently admitted scan stages")
-	stageMemory := fs.Int64("stage-memory-mib", 2048, "total scheduler memory-admission budget in MiB")
+	stageWorkers := fs.Int("stage-workers", workersDefault, "maximum concurrently admitted scan stages")
+	stageMemory := fs.Int64("stage-memory-mib", memoryDefault, "total scheduler memory-admission budget in MiB")
 	maxFile := fs.Int64("max-file-bytes", cfg.Inventory.MaxFileBytes, "largest individual regular file hashed or parsed; 0 disables")
 	maxText := fs.Int64("max-text-bytes", cfg.Inventory.MaxTextBytes, "largest text file parsed or normalized")
 	maxRepository := fs.Int64("max-repository-bytes", cfg.Inventory.MaxRepositoryBytes, "maximum encountered repository bytes; 0 disables")
@@ -69,8 +94,8 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 	pluginTimeout := fs.Duration("plugin-timeout", cfg.PluginTimeout(), "per-plugin wall-clock timeout")
 	pluginOutput := fs.Int64("plugin-output-bytes", cfg.Plugins.MaximumOutputBytes, "maximum plugin stdout bytes")
 	noPlugins := fs.Bool("no-plugins", !cfg.Plugins.Enabled, "disable all language adapters; direct scan requires this or --no-python")
-	noGitMetadata := fs.Bool("no-git-metadata", false, "skip the Git metadata helper and record Git provenance as unavailable")
-	noPython := fs.Bool("no-python", !cfg.Plugins.PythonAST.Enabled, "disable the Python syntax adapter; direct scan requires this or --no-plugins")
+	noGitMetadata := fs.Bool("no-git-metadata", localStatic, "skip the Git metadata helper and record Git provenance as unavailable")
+	noPython := fs.Bool("no-python", localStatic || !cfg.Plugins.PythonAST.Enabled, "disable the Python syntax adapter; direct scan requires this or --no-plugins")
 	noGo := fs.Bool("no-go", !cfg.Plugins.GoAST.Enabled, "disable the Go syntax adapter")
 	noTypeScript := fs.Bool("no-typescript", !cfg.Plugins.TypeScriptSyntax.Enabled, "disable the JavaScript and TypeScript syntax adapter")
 	scipIndexes := stringList{}
@@ -135,11 +160,27 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 	if fs.NArg() == 1 {
 		source = fs.Arg(0)
 	}
-	acquired, err := acquire.Open(ctx, source, acquire.Options{
-		GitExecutable: *gitExecutable, Ref: *gitRef, Depth: *cloneDepth, Submodules: *submodules,
-		Timeout: *gitTimeout, TemporaryRoot: *acquireTemp, KeepMaterialized: *keepMaterialized,
-		AllowFileURLs: *allowFileURL, MaximumLogBytes: 2 * 1024 * 1024,
-	})
+	var acquired acquire.Result
+	if localStatic {
+		if err := validateLocalStaticOptions(fs, *noPython, *noGitMetadata,
+			*stageWorkers, *stageMemory, *maxFiles, *maxRepository, *maxFile, *maxText); err != nil {
+			return err
+		}
+		acquired, err = acquire.OpenLocal(source)
+		if err == nil {
+			restore, prepareErr := prepareLocalStaticScan()
+			if prepareErr != nil {
+				return prepareErr
+			}
+			defer restore()
+		}
+	} else {
+		acquired, err = acquire.Open(ctx, source, acquire.Options{
+			GitExecutable: *gitExecutable, Ref: *gitRef, Depth: *cloneDepth, Submodules: *submodules,
+			Timeout: *gitTimeout, TemporaryRoot: *acquireTemp, KeepMaterialized: *keepMaterialized,
+			AllowFileURLs: *allowFileURL, MaximumLogBytes: 2 * 1024 * 1024,
+		})
+	}
 	if err != nil {
 		return err
 	}
