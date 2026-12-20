@@ -306,7 +306,7 @@ func TestMCPHelpersAndSchemas(t *testing.T) {
 	if len(setArg(values, "array")) != 1 || len(setArg(values, "strings")) != 1 || len(setArg(values, "csv")) != 2 {
 		t.Fatal("setArg mismatch")
 	}
-	if len(tools()) != 8 || pathSchema()["properties"] == nil || traversalSchema("node")["required"] == nil {
+	if len(tools()) != 9 || pathSchema()["properties"] == nil || traversalSchema("node")["required"] == nil {
 		t.Fatal("tool schema mismatch")
 	}
 	if errorResponse(json.RawMessage("1"), -1, "bad", "data").Error == nil || toolError(errors.New("bad"))["isError"] != true {
@@ -320,6 +320,7 @@ func TestMCPServerConcurrentReadSafety(t *testing.T) {
 		{"tools/list", `{}`}, {"resources/read", `{"uri":"rkc://snapshot/coverage"}`},
 		{"tools/call", `{"name":"rkc.search","arguments":{"query":"Alpha"}}`},
 		{"tools/call", `{"name":"rkc.neighborhood","arguments":{"node":"a"}}`},
+		{"tools/call", `{"name":"rkc.audit","arguments":{"max_loc":500,"limit":20}}`},
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {

@@ -6,6 +6,7 @@ package semanticdiff
 import (
 	"sort"
 
+	"github.com/neuroforge-io/RKC/internal/audit"
 	"github.com/neuroforge-io/RKC/pkg/rkcmodel"
 )
 
@@ -71,6 +72,17 @@ type Summary struct {
 	RiskChanges       int `json:"risk_changes"`
 }
 
+// Tombstone records a retired repository artifact and its inferred live
+// replacement (via exact SHA-256 move or canonical family stem match) so
+// downstream agent memory indexes can evict stale paths and redirect cleanly.
+type Tombstone struct {
+	RetiredPath     string   `json:"retired_path"`
+	ReplacementPath string   `json:"replacement_path,omitempty"`
+	MatchMethod     string   `json:"match_method"`
+	Confidence      float64  `json:"confidence"`
+	RetiredSymbols  []string `json:"retired_symbols,omitempty"`
+}
+
 // Report is the deterministic semantic comparison between two immutable
 // snapshots, with detailed changes and a summary computed from those details.
 type Report struct {
@@ -81,6 +93,7 @@ type Report struct {
 	Artifacts     []ArtifactChange `json:"artifacts"`
 	Nodes         []NodeChange     `json:"nodes"`
 	Edges         []EdgeChange     `json:"edges"`
+	Tombstones    []Tombstone      `json:"tombstones,omitempty"`
 }
 
 // Compare matches artifacts by path, nodes by their most stable logical key,
@@ -127,7 +140,84 @@ func Compare(before, after rkcmodel.Bundle) Report {
 			report.Summary.EdgesModified++
 		}
 	}
+	report.Tombstones = deriveTombstones(report.Artifacts, report.Nodes, after.Artifacts)
 	return report
+}
+
+func deriveTombstones(
+	artifactChanges []ArtifactChange,
+	nodeChanges []NodeChange,
+	afterArtifacts []rkcmodel.Artifact,
+) []Tombstone {
+	removedByPath := map[string]*rkcmodel.Artifact{}
+	addedBySHA := map[string]string{}
+	afterByFamily := map[string]string{}
+	for _, ch := range artifactChanges {
+		if ch.Kind == "removed" && ch.Before != nil {
+			removedByPath[ch.Before.Path] = ch.Before
+		} else if ch.Kind == "added" && ch.After != nil && ch.After.SHA256 != "" {
+			if _, exists := addedBySHA[ch.After.SHA256]; !exists {
+				addedBySHA[ch.After.SHA256] = ch.After.Path
+			}
+		}
+	}
+	if len(removedByPath) == 0 {
+		return nil
+	}
+	for _, art := range afterArtifacts {
+		if fam, ok := audit.CanonicalFamilyStem(art.Path); ok {
+			if _, exists := afterByFamily[fam]; !exists {
+				afterByFamily[fam] = art.Path
+			}
+		}
+	}
+	symsByPath := map[string][]string{}
+	for _, nch := range nodeChanges {
+		if nch.Kind == "removed" && nch.Before != nil && nch.Before.Source != nil {
+			p := nch.Before.Source.Path
+			if _, isRemoved := removedByPath[p]; isRemoved && nch.Before.Name != "" {
+				symsByPath[p] = append(symsByPath[p], nch.Before.Name)
+			}
+		}
+	}
+	paths := make([]string, 0, len(removedByPath))
+	for p := range removedByPath {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	out := make([]Tombstone, 0, len(paths))
+	for _, p := range paths {
+		art := removedByPath[p]
+		repPath := ""
+		method := "deleted"
+		conf := 0.0
+		if art.SHA256 != "" {
+			if movedTo, ok := addedBySHA[art.SHA256]; ok {
+				repPath = movedTo
+				method = "sha256_move"
+				conf = 1.0
+			}
+		}
+		if repPath == "" {
+			if fam, ok := audit.CanonicalFamilyStem(p); ok {
+				if canon, found := afterByFamily[fam]; found {
+					repPath = canon
+					method = "family_consolidation"
+					conf = 0.85
+				}
+			}
+		}
+		syms := symsByPath[p]
+		sort.Strings(syms)
+		out = append(out, Tombstone{
+			RetiredPath:     p,
+			ReplacementPath: repPath,
+			MatchMethod:     method,
+			Confidence:      conf,
+			RetiredSymbols:  syms,
+		})
+	}
+	return out
 }
 
 func compareArtifacts(before, after []rkcmodel.Artifact) []ArtifactChange {

@@ -198,3 +198,38 @@ func TestKeysFieldClassifiersAndSeverityHelpers(t *testing.T) {
 		t.Fatalf("unionKeys = %v", got)
 	}
 }
+
+func TestCompareEmitsTombstonesForMovesAndVersionConsolidations(t *testing.T) {
+	before := rkcmodel.Bundle{
+		Snapshot: rkcmodel.Snapshot{ID: "rkc:snapshot:000000000000000000000001"},
+		Artifacts: []rkcmodel.Artifact{
+			{ID: "a1", Path: "scripts/old_moved.py", SHA256: "deadbeef1234", Text: true},
+			{ID: "a2", Path: "scripts/verify_v1.py", SHA256: "aaaa1111", Text: true},
+			{ID: "a3", Path: "scripts/verify_v2.py", SHA256: "bbbb2222", Text: true},
+		},
+		Nodes: []rkcmodel.Node{
+			{ID: "n1", Name: "legacy_fn", Source: &rkcmodel.SourceRange{Path: "scripts/verify_v1.py"}},
+		},
+	}
+	after := rkcmodel.Bundle{
+		Snapshot: rkcmodel.Snapshot{ID: "rkc:snapshot:000000000000000000000002"},
+		Artifacts: []rkcmodel.Artifact{
+			{ID: "b1", Path: "scripts/new_location.py", SHA256: "deadbeef1234", Text: true},
+			{ID: "b2", Path: "scripts/verify_v2.py", SHA256: "bbbb2222", Text: true},
+		},
+	}
+	rep := Compare(before, after)
+	if len(rep.Tombstones) != 2 {
+		t.Fatalf("tombstones = %+v, want 2", rep.Tombstones)
+	}
+	byPath := map[string]Tombstone{}
+	for _, tb := range rep.Tombstones {
+		byPath[tb.RetiredPath] = tb
+	}
+	if byPath["scripts/old_moved.py"].ReplacementPath != "scripts/new_location.py" || byPath["scripts/old_moved.py"].MatchMethod != "sha256_move" {
+		t.Fatalf("unexpected move tombstone: %+v", byPath["scripts/old_moved.py"])
+	}
+	if byPath["scripts/verify_v1.py"].ReplacementPath != "scripts/verify_v2.py" || byPath["scripts/verify_v1.py"].MatchMethod != "family_consolidation" {
+		t.Fatalf("unexpected consolidation tombstone: %+v", byPath["scripts/verify_v1.py"])
+	}
+}

@@ -80,6 +80,8 @@ func dispatch(args []string) error {
 		return runImpact(args[1:])
 	case "components":
 		return runComponents(args[1:])
+	case "audit":
+		return runAudit(args[1:])
 	case "counterfactual":
 		return runCounterfactual(args[1:])
 	case "diff":
@@ -163,6 +165,7 @@ Explore and explain:
   path         Find a bounded graph path between two nodes
   impact       Traverse bounded impact relationships from one node
   components   List strongly connected graph components
+  audit        Audit oversized files, duplicates, version families, orphans, and cycles
   counterfactual Compare a route after bounded hypothetical node/edge removal
   diff         Compare two compiled atlas snapshots
 
