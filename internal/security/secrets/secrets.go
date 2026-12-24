@@ -499,6 +499,11 @@ func mergeFindings(findings []Finding) []Finding {
 }
 
 func isPlaceholder(value string) bool {
+	// Rescanning a sanitized bundle must recognize only our exact marker.
+	// Check before trimming or folding so decorated values still get reviewed.
+	if value == redactionToken {
+		return true
+	}
 	value = strings.TrimSpace(strings.Trim(value, "'\"`"))
 	lower := strings.ToLower(value)
 	if _, ok := placeholderValues[lower]; ok {

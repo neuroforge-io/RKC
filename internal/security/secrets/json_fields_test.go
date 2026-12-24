@@ -3,10 +3,42 @@ package secrets
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestCanonicalRedactionMarkerSurvivesRescan(t *testing.T) {
+	const key = "password"
+	fields := map[string]string{key: strings.Repeat("sample", 2)}
+	count := 0
+	redactReflect(reflect.ValueOf(fields), nil, &count)
+	if count != 1 || fields["password"] != redactionToken || !IsPlaceholder(redactionToken) {
+		t.Fatal("credential did not produce the canonical marker")
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil || len(Scan(encoded)) != 0 || len(Scan([]byte(key+"="+redactionToken))) != 0 {
+		t.Fatal("an already sanitized value was reported again")
+	}
+	for i, value := range []string{
+		strings.ToLower(redactionToken), " " + redactionToken, redactionToken + " ",
+		"x" + redactionToken, redactionToken + "x", redactionToken + redactionToken,
+	} {
+		fields["password"] = value
+		encoded, err = json.Marshal(fields)
+		if err != nil || IsPlaceholder(value) || len(Scan(encoded)) != 1 {
+			t.Fatalf("decorated marker %d lost its finding", i)
+		}
+	}
+	for _, prefix := range []string{key + "=", `"` + key + `":`} {
+		input := []byte(prefix + `"` + redactionToken + `" + "suffix"`)
+		findings := Scan(input)
+		if len(findings) != 1 || bytes.Contains(Redact(input, findings), []byte("suffix")) {
+			t.Fatal("a marker fragment suppressed a joined value")
+		}
+	}
+}
 
 func TestQuotedJSONKeysEscapesShortValuesAndReferences(t *testing.T) {
 	t.Parallel()

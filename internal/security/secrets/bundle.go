@@ -298,7 +298,7 @@ func redactCredentialMapString(value reflect.Value, qualifier string, redactions
 		return
 	}
 	text := value.String()
-	if text == "" || text == redactionToken || isCredentialMetadata(qualifier, text) || isPlaceholder(text) || looksLikeReference(text) {
+	if text == "" || isCredentialMetadata(qualifier, text) || isPlaceholder(text) || looksLikeReference(text) {
 		return
 	}
 	value.SetString(redactionToken)
