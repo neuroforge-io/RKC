@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
 	"regexp"
 	"sort"
 	"strconv"
@@ -49,7 +51,7 @@ var detectors = []detector{
 	{kind: "basic_auth_password", confidence: 0.9, pattern: regexp.MustCompile(`(?i)://[^\s/:@]{1,128}:([^\s/@]{8,256})@`), group: 1},
 }
 
-var assignmentPattern = regexp.MustCompile(`(?im)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*["']?([^\s"'#,;]{8,512})`)
+var assignmentPattern = regexp.MustCompile(`(?im)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*`)
 
 // Quoted JSON keys need their own recognizer: the closing key quote prevents
 // the ordinary assignment recognizer from matching. Preserve raw byte ranges,
@@ -123,19 +125,20 @@ func ScanContext(ctx context.Context, data []byte) ([]Finding, error) {
 			findings = append(findings, makeIndexedFinding(start, end, detector.kind, detector.confidence, ""))
 		}
 	}
+	consumed := 0
 	for _, match := range assignmentPattern.FindAllSubmatchIndex(data, -1) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(match) < 6 || match[4] < 0 {
+		if match[0] < consumed {
 			continue
 		}
-		if isTypedParameterAnnotation(data, match[2], match[3], match[4]) {
+		start, end, value := assignmentValue(data, match[1])
+		consumed = end
+		if len(value) < minimumPropagatedLiteralBytes || isTypedParameterAnnotation(data, match[2], match[3], start) {
 			continue
 		}
 		key := string(data[match[2]:match[3]])
-		start, end := match[4], match[5]
-		value := string(data[start:end])
 		if isPlaceholder(value) || looksLikeReference(value) || isUnquotedSourceReference(data, start, value) {
 			continue
 		}
@@ -150,17 +153,120 @@ func ScanContext(ctx context.Context, data []byte) ([]Finding, error) {
 			return nil, err
 		}
 		var key, value string
-		if json.Unmarshal(data[match[2]-1:match[3]+1], &key) != nil || !IsSecretName(key) ||
-			json.Unmarshal(data[match[4]-1:match[5]+1], &value) != nil ||
-			value == "" || isPlaceholder(value) || looksLikeReference(value) {
+		if json.Unmarshal(data[match[2]-1:match[3]+1], &key) != nil {
 			continue
 		}
-		findings = append(findings, makeIndexedFinding(match[4], match[5], "json_secret_field", .9, key))
+		qualifier, candidate := credentialKeyQualifier(key)
+		if !candidate || json.Unmarshal(data[match[4]-1:match[5]+1], &value) != nil {
+			continue
+		}
+		start, end, joined := assignmentValue(data, match[4]-1)
+		if end > match[5] {
+			value = joined
+		}
+		if value != "" && !isCredentialMetadata(qualifier, value) && !isPlaceholder(value) && !looksLikeReference(value) {
+			findings = append(findings, makeIndexedFinding(start, end, "json_secret_field", .9, key))
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return mergeFindings(findings), nil
+}
+
+// Assignment boundaries come from the source, not from credential-shaped
+// prefixes. Keep the original bytes (including escapes and joins) for masking.
+func assignmentValue(data []byte, start int) (int, int, string) {
+	if start >= len(data) {
+		return start, start, ""
+	}
+	if data[start] == '(' && start+1 < len(data) && isQuote(data[start+1]) {
+		start++
+	}
+	if !isQuote(data[start]) {
+		end, depth := start, 0
+		for end < len(data) && end-start < 512 {
+			switch c := data[end]; {
+			case c == '\n' || c == '\r' || c == '#' || c == ';':
+				return start, end, string(data[start:end])
+			case c == '(' || c == '[':
+				depth++
+			case c == ')' || c == ']':
+				if depth == 0 {
+					return start, end, string(data[start:end])
+				}
+				depth--
+			case depth == 0 && (isQuote(c) || c == ' ' || c == '\t' || c == '\f' || c == ','):
+				return start, end, string(data[start:end])
+			case isQuote(c):
+				end = quoteEnd(data, end)
+				if end == len(data) || data[end] != c {
+					return start, end, string(data[start:end])
+				}
+			}
+			end++
+		}
+		return start, end, string(data[start:end])
+	}
+	open, end := start, start
+	var joined strings.Builder
+	for open < len(data) && isQuote(data[open]) {
+		end = quoteEnd(data, open)
+		joined.Write(data[open+1 : end])
+		if end == len(data) || data[end] != data[open] {
+			break
+		}
+		open = end + 1
+		for open < len(data) && (data[open] == ' ' || data[open] == '\t') {
+			open++
+		}
+		if open < len(data) && data[open] == '+' {
+			open++
+			for open < len(data) && strings.ContainsRune(" \t\r\n", rune(data[open])) {
+				open++
+			}
+		}
+	}
+	return start + 1, end, joined.String()
+}
+
+func quoteEnd(data []byte, open int) int {
+	end := open + 1
+	for end < len(data) && data[end] != data[open] && data[end] != '\n' && data[end] != '\r' {
+		if data[end] == '\\' && end+1 < len(data) {
+			end++
+		}
+		end++
+	}
+	return end
+}
+
+func isQuote(c byte) bool { return c == '\'' || c == '"' }
+
+// Only a complete unquoted call consisting of references supplies evidence
+// for computed input. Incomplete syntax, string arguments and stand-alone
+// dotted names are ambiguous and remain eligible for review.
+func isReferenceCall(value string) bool {
+	if len(value) > 512 || !strings.HasSuffix(value, ")") {
+		return false
+	}
+	expr, err := parser.ParseExpr(value)
+	if err != nil {
+		return false
+	}
+	if _, ok := expr.(*ast.CallExpr); !ok {
+		return false
+	}
+	reference := true
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch n.(type) {
+		case nil, *ast.Ident, *ast.CallExpr, *ast.SelectorExpr, *ast.IndexExpr:
+		default:
+			reference = false
+		}
+		return reference
+	})
+	return reference
 }
 
 // Known configuration objects in source expressions refer to a value held
@@ -170,7 +276,7 @@ func isUnquotedSourceReference(data []byte, start int, value string) bool {
 	if start <= 0 || start > len(data) || data[start-1] == '\'' || data[start-1] == '"' {
 		return false
 	}
-	return sourceReferencePattern.MatchString(strings.TrimRight(value, ")"))
+	return sourceReferencePattern.MatchString(strings.TrimRight(value, ")")) || isReferenceCall(value)
 }
 
 func isTypedParameterAnnotation(data []byte, keyStart, keyEnd, valueStart int) bool {

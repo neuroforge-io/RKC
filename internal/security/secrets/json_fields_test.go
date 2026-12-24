@@ -3,6 +3,7 @@ package secrets
 import (
 	"bytes"
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -71,4 +72,110 @@ func TestContextualSecretScanningAndRedactionPreserveCoordinates(t *testing.T) {
 // reserialization: the Unicode-key and escaped-value tests bind raw ranges.
 func quotedJSONFixturePair(rawKey, rawValue string) string {
 	return `"` + rawKey + `":"` + rawValue + `"`
+}
+
+func TestQuotedCredentialRolesAndIndependentProviderEvidence(t *testing.T) {
+	t.Parallel()
+	for key, value := range map[string]string{
+		"tokenizer": "ordinary-model-vocabulary", "token_count": "42", "secret_kind": "json_secret_field",
+		"credential_policy": "strict", "apiKeyEnv": "LOCAL_KEY", "max_tokens": "1234", "modelTokenLimit": "100",
+	} {
+		if got := Scan([]byte(quotedJSONFixturePair(key, value))); len(got) != 0 {
+			t.Errorf("metadata %s classified as a credential value", key)
+		}
+	}
+	for _, key := range []string{"userPassword", "service_secret", "apiKey", "account-credential", "accessTokenValue", "private_key", "credentials", "passwords", "api_key_prod", "password_backup"} {
+		for _, value := range []string{"short", "1234"} {
+			if got := Scan([]byte(quotedJSONFixturePair(key, value))); len(got) != 1 || got[0].Confidence < .90 {
+				t.Errorf("missed credential field %s", key)
+			}
+		}
+	}
+	provider := "ghp_" + strings.Repeat("Q2", 16)
+	if got := Scan([]byte(quotedJSONFixturePair("tokenizer", provider))); len(got) != 1 || got[0].Kind != "github_token" {
+		t.Fatal("metadata role masked provider-specific evidence")
+	}
+}
+
+func TestAssignmentExpressionsRequireCompleteSourceEvidence(t *testing.T) {
+	t.Parallel()
+	key := "private" + "_key"
+	for _, expr := range []string{"store.get()", "deriveKey(user.key)", "service.load(ctx.lookup(key))"} {
+		if got := Scan([]byte(key + " = " + expr)); len(got) != 0 {
+			t.Fatal("complete reference call reported as a secret")
+		}
+		for _, quote := range []string{"'", "\""} {
+			if got := Scan([]byte(key + " = " + quote + expr + quote)); len(got) != 1 {
+				t.Fatal("quoted lookalike was suppressed")
+			}
+		}
+	}
+	for _, expr := range []string{"arbitrary.longcredentialvalue", "service.load(broken", "service.load(...)suffix", "some-identifier-12345"} {
+		if got := Scan([]byte(key + " = " + expr)); len(got) != 1 {
+			t.Fatal("an ambiguous unquoted value was suppressed")
+		}
+	}
+}
+
+func TestSplitAssignmentsRetainCompleteSourceSpans(t *testing.T) {
+	t.Parallel()
+	left, right := "Q7a-", "xPp0.mrf2+6DqkL9Wg"
+	for _, parts := range []string{"'" + left + "' + '" + right + "'", "\"" + left + "\" \"" + right + "\"", "'" + left + "' +\n \"" + right + "\""} {
+		prefix := "pass" + "word = "
+		data := []byte(prefix + parts + ", keep")
+		got := Scan(data)
+		if len(got) != 1 || got[0].Confidence < .90 || got[0].StartByte != len(prefix)+1 || got[0].EndByte != len(prefix)+len(parts)-1 {
+			t.Fatal("split assignment missing full high-confidence evidence")
+		}
+		redacted := string(Redact(data, got))
+		if strings.Contains(redacted, left) || strings.Contains(redacted, right) || !strings.HasSuffix(redacted, ", keep") || len(data) != len(redacted) {
+			t.Fatal("split value or metadata was incorrectly redacted")
+		}
+	}
+}
+
+func TestLiteralBearingExpressionsKeepTheirPayloadMasked(t *testing.T) {
+	t.Parallel()
+	payload := "K8xh7qpV" + "2QPM4zbhA0gY"
+	for _, expr := range []string{
+		"f(\"" + payload + "\")",
+		"client.fromKey('" + payload + "')",
+		"load(ref, \"" + payload + "\")",
+		"\"" + payload + "\"",
+		payload,
+	} {
+		data := []byte("api" + "_key = " + expr + ", keep")
+		got := Scan(data)
+		if len(got) != 1 || got[0].Confidence < .90 || strings.Contains(string(Redact(data, got)), payload) || !strings.HasSuffix(string(Redact(data, got)), ", keep") {
+			t.Fatal("literal-bearing assignment was not completely masked")
+		}
+	}
+	left, right := payload[:4], payload[4:]
+	data := []byte(quotedJSONFixturePair("client_secret", left) + " + \"" + right + "\"")
+	got := Scan(data)
+	if len(got) != 1 || got[0].EndByte != len(data)-1 || strings.Contains(string(Redact(data, got)), right) {
+		t.Fatal("joined literal in quoted field was truncated")
+	}
+}
+
+func TestNonterminalCredentialMarkersRemainProtected(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{
+		"api_key_prod", "password_backup", "clientSecretPrevious", "server.private-key.old",
+		"oauth_token_secondary", "password3", "tokenizer_api_key_prod", "tokenizer_service_token_backup",
+		"token_count", "model_token_limit", "secret_kind", "credential_policy", "apiKeyEnv", "api_key_backup_name",
+	} {
+		value := "Af90r5gs" + "x_m8ZCkT09uQ"
+		data := []byte(quotedJSONFixturePair(key, value))
+		got := Scan(data)
+		if len(got) != 1 || got[0].Confidence < .90 || bytes.Contains(Redact(data, got), []byte(value)) {
+			t.Errorf("credential field %s escaped source redaction", key)
+		}
+		attributes := map[string]any{key: value}
+		redactions := 0
+		redactReflect(reflect.ValueOf(&attributes), nil, &redactions)
+		if attributes[key] != redactionToken || redactions != 1 {
+			t.Errorf("credential field %s escaped bundle redaction", key)
+		}
+	}
 }

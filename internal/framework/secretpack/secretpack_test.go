@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/neuroforge-io/RKC/pkg/pluginapi"
+	"github.com/neuroforge-io/RKC/pkg/rkcmodel"
 )
 
 func TestExtractSecretsWithholdsValuesAndIsDeterministic(t *testing.T) {
@@ -99,5 +100,34 @@ func writeSecretpackTestFile(t *testing.T, root, relative, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExtractRetainsCredentialReviewInEverySourcePath(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	left, right := "qW7+", "a4_512bsv9-K2m.Pp3"
+	provider := "ghp_" + strings.Repeat("Q2", 16)
+	input := strings.Join([]string{
+		"client" + "_secret = " + "\"" + left + "\" + \"" + right + "\"",
+		"api" + "_key = " + "\"" + "factory.lookup(settings.current)" + "\"",
+		"note = " + "\"" + provider + "\"",
+		"private" + "_key = " + "factory.lookup(settings.current)",
+	}, "\n")
+	for _, path := range []string{"app/config.py", "tests/test_auth.py", "fixtures/sample.txt"} {
+		writeSecretpackTestFile(t, root, path, input)
+		fragment, err := Extract(Options{Root: root, Files: []pluginapi.FileRef{{Path: path, ArtifactID: "test"}}})
+		if err != nil || len(fragment.Nodes) != 3 {
+			t.Fatalf("%s: expected three credential findings, got %d", path, len(fragment.Nodes))
+		}
+		for _, node := range fragment.Nodes {
+			if !rkcmodel.IsHighConfidenceSecret(node) || node.Source == nil || node.Source.Path != path {
+				t.Fatalf("%s: missing high-confidence source citation", path)
+			}
+		}
+		data, err := json.Marshal(fragment)
+		if err != nil || strings.Contains(string(data), left) || strings.Contains(string(data), right) || strings.Contains(string(data), provider) {
+			t.Fatal("credential material was retained in the fragment")
+		}
 	}
 }

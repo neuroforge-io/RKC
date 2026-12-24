@@ -195,8 +195,10 @@ func redactValue(value reflect.Value, literals []string, redactions *int, struct
 			current := value.MapIndex(entry.originalKey)
 			copyValue := reflect.New(current.Type()).Elem()
 			copyValue.Set(current)
-			if name, ok := mapKeyString(entry.originalKey); ok && !entry.keyChanged && isCredentialValueKey(name) {
-				redactCredentialMapString(copyValue, redactions)
+			if name, ok := mapKeyString(entry.originalKey); ok && !entry.keyChanged {
+				if qualifier, found := credentialKeyQualifier(name); found {
+					redactCredentialMapString(copyValue, qualifier, redactions)
+				}
 			}
 			// Attributes and other open maps are payload, including any typed
 			// structs nested inside them. Their keys cannot confer provenance.
@@ -227,19 +229,47 @@ func redactValue(value reflect.Value, literals []string, redactions *int, struct
 	}
 }
 
-func isCredentialValueKey(name string) bool {
-	compact := strings.ToLower(strings.NewReplacer("-", "", ".", "", "_", "").Replace(name))
-	switch compact {
-	case "secret", "credential", "credentials", "privatekey", "secretkey", "clientsecret":
-		return true
-	}
-	// Value-bearing suffixes admit provider-specific fields such as
-	// openai_api_key and userPassword while metadata/reference suffixes such
-	// as APIKeyEnv, token_count, secret_kind, and tokenizer stay untouched.
-	for _, suffix := range []string{"password", "passwd", "token", "apikey", "privatekey", "secretkey", "clientsecret"} {
-		if strings.HasSuffix(compact, suffix) {
-			return true
+var credentialKeySeparators = strings.NewReplacer("-", "", ".", "", "_", "")
+
+// Keep the qualifier after the credential marker. Provider prefixes, deployment
+// names, backup slots and unknown suffixes can all carry credential values.
+func credentialKeyQualifier(name string) (string, bool) {
+	compact := strings.ToLower(credentialKeySeparators.Replace(name))
+	for _, marker := range []string{"password", "passwd", "apikey", "privatekey", "secret", "credential", "token"} {
+		for rest := compact; ; {
+			_, tail, found := strings.Cut(rest, marker)
+			if !found {
+				break
+			}
+			// A tokenizer or tokenization method is a linguistic operation.
+			// Keep checking for another marker in the same field name.
+			if marker == "token" && (strings.HasPrefix(tail, "ize") || strings.HasPrefix(tail, "ization") || strings.HasPrefix(tail, "izing")) {
+				rest = tail
+				continue
+			}
+			if marker == "token" && tail == "s" {
+				return "count", true
+			}
+			return tail, true
 		}
+	}
+	return "", false
+}
+
+// A qualifier alone does not establish metadata. Require evidence of the
+// declared value type before preserving counters or symbolic descriptors.
+func isCredentialMetadata(qualifier, value string) bool {
+	switch qualifier {
+	case "count", "limit", "budget", "size":
+		_, err := strconv.ParseUint(value, 10, 64)
+		return err == nil
+	case "env", "kind", "name", "policy", "status", "type":
+		for _, c := range value {
+			if c != '-' && c != '_' && c != '.' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') {
+				return false
+			}
+		}
+		return value != "" && (value == strings.ToLower(value) || value == strings.ToUpper(value))
 	}
 	return false
 }
@@ -247,10 +277,10 @@ func isCredentialValueKey(name string) bool {
 // Bare plugin attributes no longer have their original source syntax. Their
 // credential-like key supplies the missing context, without turning that value
 // into a substring replacement rule for every other field in the repository.
-func redactCredentialMapString(value reflect.Value, redactions *int) {
+func redactCredentialMapString(value reflect.Value, qualifier string, redactions *int) {
 	if value.Kind() == reflect.Pointer {
 		if !value.IsNil() {
-			redactCredentialMapString(value.Elem(), redactions)
+			redactCredentialMapString(value.Elem(), qualifier, redactions)
 		}
 		return
 	}
@@ -258,7 +288,7 @@ func redactCredentialMapString(value reflect.Value, redactions *int) {
 	if value.Kind() == reflect.Interface && !value.IsNil() {
 		copyValue := reflect.New(value.Elem().Type()).Elem()
 		copyValue.Set(value.Elem())
-		redactCredentialMapString(copyValue, redactions)
+		redactCredentialMapString(copyValue, qualifier, redactions)
 		if value.CanSet() {
 			value.Set(copyValue)
 		}
@@ -268,7 +298,7 @@ func redactCredentialMapString(value reflect.Value, redactions *int) {
 		return
 	}
 	text := value.String()
-	if text == "" || text == redactionToken || isPlaceholder(text) || looksLikeReference(text) {
+	if text == "" || text == redactionToken || isCredentialMetadata(qualifier, text) || isPlaceholder(text) || looksLikeReference(text) {
 		return
 	}
 	value.SetString(redactionToken)
