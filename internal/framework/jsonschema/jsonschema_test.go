@@ -112,11 +112,13 @@ func TestExtractJSONSchemaRichDocumentAndDeterminism(t *testing.T) {
 func TestExtractJSONSchemaDiagnosticsAndClassification(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
+	writeSchemaTestFile(t, root, "schema_examples.json", `[["example", "example.schema.json"]]`)
 	writeSchemaTestFile(t, root, "broken.schema.json", `{not-json`)
 	writeSchemaTestFile(t, root, "broken.json", `{not-json`)
 	writeSchemaTestFile(t, root, "openapi.schema.json", `{"openapi":"3.1.0","paths":{},"properties":{"x":{"type":"string"}}}`)
 
 	fragment, err := Extract(Options{Root: root, Files: []pluginapi.FileRef{
+		{ArtifactID: "array", Path: "schema_examples.json", SHA256: "array"},
 		{ArtifactID: "ordinary", Path: "broken.json", SHA256: "one"},
 		{ArtifactID: "schema", Path: "broken.schema.json", SHA256: "two"},
 		{ArtifactID: "openapi", Path: "openapi.schema.json", SHA256: "three"},

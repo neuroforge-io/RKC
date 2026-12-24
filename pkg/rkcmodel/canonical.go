@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"sort"
 	"strings"
 	"time"
@@ -26,16 +27,51 @@ func ContentID(data []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// trimTrailingNLWriter streams bytes into a hash.Hash while stripping a single
+// trailing '\n' emitted by json.Encoder.Encode so the resulting digest matches
+// sha256.Sum256(json.Marshal(v)) without allocating a contiguous JSON buffer.
+type trimTrailingNLWriter struct {
+	h          hash.Hash
+	hasPending bool
+	pending    byte
+}
+
+func (w *trimTrailingNLWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.hasPending {
+		if _, err := w.h.Write([]byte{w.pending}); err != nil {
+			return 0, err
+		}
+	}
+	if len(p) > 1 {
+		if _, err := w.h.Write(p[:len(p)-1]); err != nil {
+			return 0, err
+		}
+	}
+	w.pending = p[len(p)-1]
+	w.hasPending = true
+	return len(p), nil
+}
+
+func (w *trimTrailingNLWriter) flush() {
+	if w.hasPending && w.pending != '\n' {
+		_, _ = w.h.Write([]byte{w.pending})
+	}
+	w.hasPending = false
+}
+
 // DigestJSON returns the lowercase SHA-256 digest of encoding/json's output for
 // v. It returns an empty string when v cannot be marshaled; use CanonicalDigest
 // for Bundle identity.
 func DigestJSON(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
+	tw := &trimTrailingNLWriter{h: sha256.New()}
+	if err := json.NewEncoder(tw).Encode(v); err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	tw.flush()
+	return hex.EncodeToString(tw.h.Sum(nil))
 }
 
 // SortBundle orders all canonical collections and stable ID lists. Map keys are
@@ -215,26 +251,95 @@ func canonicalBundle(bundle Bundle) (Bundle, error) {
 	return out, nil
 }
 
-// CanonicalJSON returns deterministic JSON for bundle after deep-copying it,
-// removing operational snapshot fields, normalizing resolutions, and sorting
-// canonical collections. The input bundle is not mutated.
-func CanonicalJSON(bundle Bundle) ([]byte, error) {
-	canonical, err := canonicalBundle(bundle)
-	if err != nil {
-		return nil, err
+func cloneSlicePreservingNil[T any](in []T) []T {
+	if in == nil {
+		return nil
 	}
-	return json.Marshal(canonical)
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
 }
 
-// CanonicalDigest returns the lowercase SHA-256 digest of CanonicalJSON. It
-// returns an empty string when the bundle cannot be represented as JSON.
-func CanonicalDigest(bundle Bundle) string {
-	data, err := CanonicalJSON(bundle)
-	if err != nil {
-		return ""
+func shallowCanonicalBundle(bundle Bundle) Bundle {
+	out := bundle
+	out.Snapshot.CreatedAt = time.Time{}
+	out.Snapshot.RootPath = ""
+	if len(bundle.Snapshot.Metadata) > 0 {
+		meta := make(map[string]string, len(bundle.Snapshot.Metadata))
+		for k, v := range bundle.Snapshot.Metadata {
+			if k == "host" || k == "pid" || k == "duration_ms" {
+				continue
+			}
+			meta[k] = v
+		}
+		if len(meta) > 0 {
+			out.Snapshot.Metadata = meta
+		} else {
+			out.Snapshot.Metadata = nil
+		}
+	} else {
+		out.Snapshot.Metadata = nil
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	out.Artifacts = cloneSlicePreservingNil(bundle.Artifacts)
+	out.Nodes = cloneSlicePreservingNil(bundle.Nodes)
+	for i := range out.Nodes {
+		if len(out.Nodes[i].EvidenceIDs) > 1 {
+			out.Nodes[i].EvidenceIDs = cloneSlicePreservingNil(out.Nodes[i].EvidenceIDs)
+		}
+	}
+	out.Edges = cloneSlicePreservingNil(bundle.Edges)
+	for i := range out.Edges {
+		if len(out.Edges[i].EvidenceIDs) > 1 {
+			out.Edges[i].EvidenceIDs = cloneSlicePreservingNil(out.Edges[i].EvidenceIDs)
+		}
+	}
+	out.Evidence = cloneSlicePreservingNil(bundle.Evidence)
+	out.Diagnostics = cloneSlicePreservingNil(bundle.Diagnostics)
+	out.Conflicts = cloneSlicePreservingNil(bundle.Conflicts)
+	for i := range out.Conflicts {
+		if len(out.Conflicts[i].CandidateIDs) > 1 {
+			out.Conflicts[i].CandidateIDs = cloneSlicePreservingNil(out.Conflicts[i].CandidateIDs)
+		}
+		if len(out.Conflicts[i].EvidenceIDs) > 1 {
+			out.Conflicts[i].EvidenceIDs = cloneSlicePreservingNil(out.Conflicts[i].EvidenceIDs)
+		}
+	}
+	out.Documents = cloneSlicePreservingNil(bundle.Documents)
+	for i := range out.Documents {
+		if len(out.Documents[i].SubjectIDs) > 1 {
+			out.Documents[i].SubjectIDs = cloneSlicePreservingNil(out.Documents[i].SubjectIDs)
+		}
+		if len(out.Documents[i].Sections) > 1 {
+			out.Documents[i].Sections = cloneSlicePreservingNil(out.Documents[i].Sections)
+		}
+	}
+	out.Claims = cloneSlicePreservingNil(bundle.Claims)
+	for i := range out.Claims {
+		if len(out.Claims[i].EvidenceIDs) > 1 {
+			out.Claims[i].EvidenceIDs = cloneSlicePreservingNil(out.Claims[i].EvidenceIDs)
+		}
+	}
+	out.Paths = cloneSlicePreservingNil(bundle.Paths)
+	SortBundle(&out)
+	return out
+}
+
+// CanonicalJSON returns deterministic JSON for bundle after removing
+// operational snapshot fields, normalizing resolutions, and sorting canonical
+// collections. The input bundle is not mutated.
+func CanonicalJSON(bundle Bundle) ([]byte, error) {
+	data, err := json.Marshal(shallowCanonicalBundle(bundle))
+	if err != nil {
+		return nil, fmt.Errorf("encode canonical bundle: %w", err)
+	}
+	return data, nil
+}
+
+// CanonicalDigest returns the lowercase SHA-256 digest of CanonicalJSON via a
+// streaming encoder without allocating a full JSON buffer. It returns an empty
+// string when the bundle cannot be represented as JSON.
+func CanonicalDigest(bundle Bundle) string {
+	return DigestJSON(shallowCanonicalBundle(bundle))
 }
 
 // SortFragment applies the same deterministic ordering rules used by a full

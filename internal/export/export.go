@@ -38,6 +38,8 @@ type Options struct {
 	DisableJSONLGraph    bool
 	DisableSearchIndex   bool
 	DisableIntegrations  bool
+	DisableDocs          bool
+	DisableNotebook      bool
 	UnsafeIncludeSecrets bool
 	// SourceFiles and SourceIdentities are private scan-session authority. Raw
 	// source names never enter the exported bundle, policy, or diagnostics.
@@ -138,11 +140,15 @@ func WriteAll(bundle model.Bundle, coverage model.Coverage, opts Options) error 
 			return fmt.Errorf("write search index: %w", err)
 		}
 	}
-	if err := writeDocs(canonical, coverage, opts, nil); err != nil {
-		return err
+	if !opts.DisableDocs {
+		if err := writeDocs(canonical, coverage, opts, nil); err != nil {
+			return err
+		}
 	}
-	if err := writeNotebookBundle(canonical, coverage, opts); err != nil {
-		return err
+	if !opts.DisableNotebook {
+		if err := writeNotebookBundle(canonical, coverage, opts); err != nil {
+			return err
+		}
 	}
 	if !opts.DisableStaticSite {
 		if err := writeSite(canonical, coverage, opts); err != nil {

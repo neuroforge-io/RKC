@@ -4,7 +4,7 @@
   "plugin": {
     "id": "rkc.python-ast",
     "name": "RKC Python AST extractor",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "api_version": "1.0",
     "license": "Apache-2.0",
     "description": "Dependency-free deterministic Python syntax extractor using the standard-library AST.",
@@ -14,10 +14,12 @@
     "kind": "native-worker",
     "entrypoint": "extractor.py",
     "protocol": "json-stdio-fragment-v1",
-    "sha256": "8d547e65df41f5e2d57b9f3fc88c9882a5f48530edd5677c51c39b14863e8912"
+    "sha256": "f1d21cbd070af8759074479855875b91e403da0c652361e6be7f063ccf6fe32e"
   },
   "capabilities": {
-    "filesystem_read": ["repository:materialized-read-only"],
+    "filesystem_read": [
+      "repository:materialized-read-only"
+    ],
     "filesystem_write": [],
     "environment": [],
     "network": [],
@@ -26,17 +28,48 @@
     "random": false
   },
   "inputs": {
-    "languages": ["python"],
-    "media_types": ["text/x-python", "text/plain"],
-    "globs": ["**/*.py", "**/*.pyi"],
-    "requires": ["python>=3.11"],
-    "capabilities": ["extract"]
+    "languages": [
+      "python"
+    ],
+    "media_types": [
+      "text/x-python",
+      "text/plain"
+    ],
+    "globs": [
+      "**/*.py",
+      "**/*.pyi"
+    ],
+    "requires": [
+      "python>=3.11"
+    ],
+    "capabilities": [
+      "extract"
+    ]
   },
   "outputs": {
-    "node_kinds": ["module", "class", "function", "method", "test", "unresolved_symbol"],
-    "edge_kinds": ["contains", "declares", "imports", "inherits", "calls"],
-    "evidence_kinds": ["declared", "syntax_inferred"],
-    "diagnostic_codes": ["RKC-PY-1001", "RKC-PY-1002"]
+    "node_kinds": [
+      "module",
+      "class",
+      "function",
+      "method",
+      "test",
+      "unresolved_symbol"
+    ],
+    "edge_kinds": [
+      "contains",
+      "declares",
+      "imports",
+      "inherits",
+      "calls"
+    ],
+    "evidence_kinds": [
+      "declared",
+      "syntax_inferred"
+    ],
+    "diagnostic_codes": [
+      "RKC-PY-1001",
+      "RKC-PY-1002"
+    ]
   },
   "limits": {
     "timeout_seconds": 60,
@@ -48,7 +81,13 @@
   },
   "determinism": {
     "level": "toolchain-dependent",
-    "cache_inputs": ["artifact.sha256", "artifact.size_bytes", "python.version", "plugin.sha256", "schema.version"]
+    "cache_inputs": [
+      "artifact.sha256",
+      "artifact.size_bytes",
+      "python.version",
+      "plugin.sha256",
+      "schema.version"
+    ]
   },
   "distribution": {}
 }

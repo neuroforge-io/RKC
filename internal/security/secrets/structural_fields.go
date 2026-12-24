@@ -9,7 +9,7 @@ import (
 
 // StructuralRedactionVersion identifies the canonical structural/payload boundary.
 // Snapshot identity recipes should bind this version when its behavior changes.
-const StructuralRedactionVersion = "canonical-structural-redaction/v1"
+const StructuralRedactionVersion = "canonical-structural-redaction/v2"
 
 var (
 	snapshotStruct   = reflect.TypeOf(rkcmodel.Snapshot{})

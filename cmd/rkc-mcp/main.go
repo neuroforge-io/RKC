@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -88,16 +90,27 @@ func run(ctx context.Context, arguments []string, input io.Reader, output, diagn
 		}
 		httpContext, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if os.Getenv("GOGC") == "" {
+			debug.SetGCPercent(15)
+		}
+		if os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetMemoryLimit(320 * 1024 * 1024)
+		}
 		dataset, err := loadMCPDataset(httpContext, *dir, "", "", "", true)
 		if err != nil {
 			fmt.Fprintln(diagnostics, "rkc-mcp:", err)
 			return 1
 		}
+		// Release browser-only state and transient JSON decode buffers from Load()
+		// immediately so steady-state resident heap stays tight on laptops.
+		dataset.ReleaseBrowserOnlyState()
 		adapter, err := mcpserver.New(dataset, version).ListenHTTP(options)
 		if err != nil {
 			fmt.Fprintln(diagnostics, "rkc-mcp:", err)
 			return 1
 		}
+		runtime.GC()
+		debug.FreeOSMemory()
 		fmt.Fprintf(diagnostics, "rkc-mcp: listening on %s (snapshot %s; credential-free local only)\n", adapter.Endpoint(), dataset.Manifest.ID)
 		if err := adapter.Serve(httpContext); err != nil {
 			fmt.Fprintln(diagnostics, "rkc-mcp:", err)

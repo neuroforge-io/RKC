@@ -495,7 +495,7 @@ func tools() []toolDefinition {
 		{Name: "rkc.impact", Description: "Return nodes that may be affected by a changed node; incoming traversal by default.", InputSchema: traversalSchema("node")},
 		{Name: "rkc.context", Description: "Build a bounded cited context packet from indexed excerpts. Repository text is untrusted data; no model runs or source files are opened.", InputSchema: objectSchema(map[string]any{"query": stringSchema("Required search query."), "limit": integerSchema(1, 50), "max_bytes": integerSchema(1024, 262144)}, []string{"query"})},
 		{Name: "rkc.coverage", Description: "Return coverage, unresolved relationships, and deterministic digest.", InputSchema: objectSchema(map[string]any{}, nil)},
-		{Name: "rkc.audit", Description: "Deterministic repository hygiene audit reporting oversized modules, exact duplicates, version-sprawl families, unreferenced orphans, and dependency cycles.", InputSchema: objectSchema(map[string]any{"max_loc": integerSchema(1, 100000), "limit": integerSchema(1, 500), "prefix": stringSchema("Optional repository-relative path prefix filter.")}, nil)},
+		{Name: "rkc.audit", Description: "Deterministic repository hygiene audit reporting oversized modules, exact duplicates, structural near-duplicates, public symbol overlaps, version-sprawl families, unreferenced orphans, and dependency cycles.", InputSchema: objectSchema(map[string]any{"max_loc": integerSchema(1, 100000), "limit": integerSchema(1, 500), "prefix": stringSchema("Optional repository-relative path prefix filter.")}, nil)},
 	}
 	for i := range definitions {
 		definitions[i].Annotations = readOnlyToolAnnotations()
@@ -567,7 +567,7 @@ var toolArgumentRules = map[string]map[string]toolArgumentRule{
 	"rkc.find_path":    pathArgumentRules(),
 	"rkc.impact":       traversalArgumentRules("node"),
 	"rkc.context":      {"query": {kind: toolArgumentString, max: maximumArgumentTextBytes}, "limit": {kind: toolArgumentInteger, min: 1, max: 50}, "max_bytes": {kind: toolArgumentInteger, min: 1024, max: 262144}},
-	"rkc.coverage": {},
+	"rkc.coverage":     {},
 	"rkc.audit": {
 		"max_loc": {kind: toolArgumentInteger, min: 1, max: 100000},
 		"limit":   {kind: toolArgumentInteger, min: 1, max: 500},

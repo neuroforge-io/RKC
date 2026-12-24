@@ -24,16 +24,19 @@ type Options struct {
 
 // Summary aggregates exact repository-wide audit counts prior to list bounds.
 type Summary struct {
-	TotalArtifacts          int `json:"total_artifacts"`
-	TotalLines              int `json:"total_lines"`
-	OversizedArtifactCount  int `json:"oversized_artifact_count"`
-	DuplicateClusterCount   int `json:"duplicate_cluster_count"`
-	DuplicateRecoverableLOC int `json:"duplicate_recoverable_loc"`
-	VersionFamilyCount      int `json:"version_family_count"`
-	FamilyRecoverableLOC    int `json:"family_recoverable_loc"`
-	OrphanArtifactCount     int `json:"orphan_artifact_count"`
-	OrphanSymbolCount       int `json:"orphan_symbol_count"`
-	CycleCount              int `json:"cycle_count"`
+	TotalArtifacts              int `json:"total_artifacts"`
+	TotalLines                  int `json:"total_lines"`
+	OversizedArtifactCount      int `json:"oversized_artifact_count"`
+	DuplicateClusterCount       int `json:"duplicate_cluster_count"`
+	DuplicateRecoverableLOC     int `json:"duplicate_recoverable_loc"`
+	NearDuplicateClusterCount   int `json:"near_duplicate_cluster_count"`
+	NearDuplicateRecoverableLOC int `json:"near_duplicate_recoverable_loc"`
+	SymbolOverlapClusterCount   int `json:"symbol_overlap_cluster_count"`
+	VersionFamilyCount          int `json:"version_family_count"`
+	FamilyRecoverableLOC        int `json:"family_recoverable_loc"`
+	OrphanArtifactCount         int `json:"orphan_artifact_count"`
+	OrphanSymbolCount           int `json:"orphan_symbol_count"`
+	CycleCount                  int `json:"cycle_count"`
 }
 
 // OversizedArtifact reports a file whose line count exceeds Options.MaxLOC.
@@ -89,17 +92,19 @@ type Cycle struct {
 
 // Report is the deterministic repository audit output for one RKC snapshot.
 type Report struct {
-	SchemaVersion      string              `json:"schema_version"`
-	SnapshotID         string              `json:"snapshot_id"`
-	MaxLOC             int                 `json:"max_loc"`
-	PathPrefix         string              `json:"path_prefix,omitempty"`
-	Summary            Summary             `json:"summary"`
-	OversizedArtifacts []OversizedArtifact `json:"oversized_artifacts"`
-	DuplicateClusters  []DuplicateCluster  `json:"duplicate_clusters"`
-	VersionFamilies    []VersionFamily     `json:"version_families"`
-	OrphanArtifacts    []OrphanArtifact    `json:"orphan_artifacts"`
-	OrphanSymbols      []OrphanSymbol      `json:"orphan_symbols"`
-	Cycles             []Cycle             `json:"cycles"`
+	SchemaVersion         string                 `json:"schema_version"`
+	SnapshotID            string                 `json:"snapshot_id"`
+	MaxLOC                int                    `json:"max_loc"`
+	PathPrefix            string                 `json:"path_prefix,omitempty"`
+	Summary               Summary                `json:"summary"`
+	OversizedArtifacts    []OversizedArtifact    `json:"oversized_artifacts"`
+	DuplicateClusters     []DuplicateCluster     `json:"duplicate_clusters"`
+	NearDuplicateClusters []NearDuplicateCluster `json:"near_duplicate_clusters"`
+	SymbolOverlapClusters []SymbolOverlapCluster `json:"symbol_overlap_clusters"`
+	VersionFamilies       []VersionFamily        `json:"version_families"`
+	OrphanArtifacts       []OrphanArtifact       `json:"orphan_artifacts"`
+	OrphanSymbols         []OrphanSymbol         `json:"orphan_symbols"`
+	Cycles                []Cycle                `json:"cycles"`
 }
 
 // Analyze inspects one compiled bundle and graph index deterministically.
@@ -116,16 +121,18 @@ func Analyze(bundle rkcmodel.Bundle, idx *graphindex.Index, opts Options) Report
 	}
 
 	report := Report{
-		SchemaVersion:      SchemaVersion,
-		SnapshotID:         bundle.Snapshot.ID,
-		MaxLOC:             opts.MaxLOC,
-		PathPrefix:         prefix,
-		OversizedArtifacts: []OversizedArtifact{},
-		DuplicateClusters:  []DuplicateCluster{},
-		VersionFamilies:    []VersionFamily{},
-		OrphanArtifacts:    []OrphanArtifact{},
-		OrphanSymbols:      []OrphanSymbol{},
-		Cycles:             []Cycle{},
+		SchemaVersion:         SchemaVersion,
+		SnapshotID:            bundle.Snapshot.ID,
+		MaxLOC:                opts.MaxLOC,
+		PathPrefix:            prefix,
+		OversizedArtifacts:    []OversizedArtifact{},
+		DuplicateClusters:     []DuplicateCluster{},
+		NearDuplicateClusters: []NearDuplicateCluster{},
+		SymbolOverlapClusters: []SymbolOverlapCluster{},
+		VersionFamilies:       []VersionFamily{},
+		OrphanArtifacts:       []OrphanArtifact{},
+		OrphanSymbols:         []OrphanSymbol{},
+		Cycles:                []Cycle{},
 	}
 
 	artifactByID := make(map[string]rkcmodel.Artifact, len(bundle.Artifacts))
@@ -321,12 +328,26 @@ func Analyze(bundle rkcmodel.Bundle, idx *graphindex.Index, opts Options) Report
 	})
 	report.Summary.CycleCount = len(report.Cycles)
 
+	report.NearDuplicateClusters, report.Summary.NearDuplicateRecoverableLOC = analyzeNearDuplicates(
+		filteredArtifacts, bundle, artifactByID, prefix,
+	)
+	report.Summary.NearDuplicateClusterCount = len(report.NearDuplicateClusters)
+
+	report.SymbolOverlapClusters = analyzeSymbolOverlaps(bundle, artifactByID, prefix)
+	report.Summary.SymbolOverlapClusterCount = len(report.SymbolOverlapClusters)
+
 	// Apply deterministic list limits after exact summary counts are recorded.
 	if len(report.OversizedArtifacts) > opts.Limit {
 		report.OversizedArtifacts = report.OversizedArtifacts[:opts.Limit]
 	}
 	if len(report.DuplicateClusters) > opts.Limit {
 		report.DuplicateClusters = report.DuplicateClusters[:opts.Limit]
+	}
+	if len(report.NearDuplicateClusters) > opts.Limit {
+		report.NearDuplicateClusters = report.NearDuplicateClusters[:opts.Limit]
+	}
+	if len(report.SymbolOverlapClusters) > opts.Limit {
+		report.SymbolOverlapClusters = report.SymbolOverlapClusters[:opts.Limit]
 	}
 	if len(report.VersionFamilies) > opts.Limit {
 		report.VersionFamilies = report.VersionFamilies[:opts.Limit]
@@ -402,6 +423,8 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "- Artifacts scanned: **%d** (%d total LOC)\n", r.Summary.TotalArtifacts, r.Summary.TotalLines)
 	fmt.Fprintf(&b, "- Oversized (>%d LOC): **%d**\n", r.MaxLOC, r.Summary.OversizedArtifactCount)
 	fmt.Fprintf(&b, "- Exact duplicate clusters: **%d** (~%d recoverable LOC)\n", r.Summary.DuplicateClusterCount, r.Summary.DuplicateRecoverableLOC)
+	fmt.Fprintf(&b, "- Near-duplicate clusters (>=0.70 Jaccard): **%d** (~%d recoverable LOC)\n", r.Summary.NearDuplicateClusterCount, r.Summary.NearDuplicateRecoverableLOC)
+	fmt.Fprintf(&b, "- Public symbol overlap clusters: **%d**\n", r.Summary.SymbolOverlapClusterCount)
 	fmt.Fprintf(&b, "- Version/wave sprawl families: **%d** (~%d recoverable LOC)\n", r.Summary.VersionFamilyCount, r.Summary.FamilyRecoverableLOC)
 	fmt.Fprintf(&b, "- Unreferenced orphan artifacts: **%d** | Orphan public symbols: **%d**\n", r.Summary.OrphanArtifactCount, r.Summary.OrphanSymbolCount)
 	fmt.Fprintf(&b, "- Dependency cycles (SCC >= 2): **%d**\n", r.Summary.CycleCount)

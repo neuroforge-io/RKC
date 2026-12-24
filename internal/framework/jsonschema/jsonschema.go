@@ -21,7 +21,7 @@ const (
 	// PluginID is the stable producer identity attached to JSON Schema facts.
 	PluginID = "rkc.json-schema"
 	// PluginVersion identifies the extraction semantics used by this adapter.
-	PluginVersion = "0.2.0"
+	PluginVersion = "0.2.1"
 )
 
 // Options supplies the materialized repository root and digest-bound candidate
@@ -206,7 +206,7 @@ func isOpenAPI(document map[string]any) bool {
 }
 func likelySchemaPath(path string) bool {
 	lower := strings.ToLower(filepath.Base(path))
-	return strings.Contains(lower, "schema")
+	return lower == "schema.json" || strings.HasSuffix(lower, ".schema.json")
 }
 func mapValue(value any) map[string]any { result, _ := value.(map[string]any); return result }
 func arrayValue(value any) []any        { result, _ := value.([]any); return result }

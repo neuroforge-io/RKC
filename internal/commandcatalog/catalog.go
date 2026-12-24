@@ -67,6 +67,8 @@ func Commands(context Context) []Command {
 		{"path", "Find a bounded path between graph nodes.", ModeRead, []string{"--help"}, generalGuidance},
 		{"impact", "Traverse bounded impact relationships.", ModeRead, []string{"--help"}, generalGuidance},
 		{"components", "List strongly connected components.", ModeRead, withDataset(), generalGuidance},
+		{"brief", "Compile selected evidence into a Markdown brief.", ModeWrites, []string{"--help"}, "Use a trusted template, explicit source bindings and a fresh output directory. Run --check first. " + generalGuidance},
+		{"locate", "Look up batches of exact function and method names.", ModeRead, withDataset("main"), generalGuidance},
 		{"audit", "Audit oversized modules, exact duplicates, version sprawl, orphans, and dependency cycles.", ModeRead, withDataset("--max-loc", "500"), generalGuidance},
 		{"counterfactual", "Compare a graph route after a bounded hypothetical intervention.", ModeRead, []string{"--help"}, "Choose source and target nodes, then omit one or more exact nodes or edges. Results are non-authoritative structural hypotheses within explicit traversal bounds, never claims of runtime causation. The preview is exact and no shell is used."},
 		{"diff", "Compare two compiled snapshots.", ModeRead, []string{"--help"}, generalGuidance},

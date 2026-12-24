@@ -241,6 +241,9 @@ func runWorkspaceSyncContext(ctx context.Context, args []string) error {
 	}
 	fs, root := workspaceFlags("sync")
 	timeout := fs.Duration("timeout", 10*time.Minute, "maximum time per source (1s to 1h)")
+	noSourceCapture := fs.Bool("no-source-capture", false, "scan a stable local source in place without a source-tree copy; reject source changes")
+	noCache := fs.Bool("no-cache", false, "disable stage cache reads and writes for this pass")
+	noPrune := fs.Bool("no-prune", false, "retain existing workspace generations; do not prune after this pass")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -278,7 +281,9 @@ func runWorkspaceSyncContext(ctx context.Context, args []string) error {
 			return errors.Join(append(failures, err)...)
 		}
 		sourceContext, cancel := context.WithTimeout(ctx, *timeout)
-		err := store.Refresh(sourceContext, source.ID, compileWorkspaceSource)
+		err := store.Refresh(sourceContext, source.ID, func(ctx context.Context, source workspace.Source, generations string) (*workspace.Active, error) {
+			return compileWorkspaceSourceUsingOptions(ctx, source, generations, workspaceCompileOptions{NoSourceCapture: *noSourceCapture, NoCache: *noCache, NoPrune: *noPrune}, runScanContext)
+		})
 		cancel()
 		if err != nil {
 			failure := fmt.Errorf("source %s refresh failed: %w", source.ID, err)
@@ -295,8 +300,10 @@ func runWorkspaceSyncContext(ctx context.Context, args []string) error {
 	if err := ctx.Err(); err != nil {
 		return errors.Join(append(failures, err)...)
 	}
-	if err := store.Prune(); err != nil {
-		failures = append(failures, fmt.Errorf("workspace generation cleanup: %w", err))
+	if !*noPrune {
+		if err := store.Prune(); err != nil {
+			failures = append(failures, fmt.Errorf("workspace generation cleanup: %w", err))
+		}
 	}
 	return errors.Join(failures...)
 }
@@ -305,6 +312,9 @@ func runWorkspaceWatch(ctx context.Context, args []string) error {
 	fs, root := workspaceFlags("watch")
 	interval := fs.Duration("interval", time.Minute, "delay after each completed pass (30s to 24h)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "maximum time per source (1s to 1h)")
+	noSourceCapture := fs.Bool("no-source-capture", false, "scan a stable local source in place without a source-tree copy; reject source changes")
+	noCache := fs.Bool("no-cache", false, "disable stage cache reads and writes for this pass")
+	noPrune := fs.Bool("no-prune", false, "retain existing workspace generations; do not prune after this pass")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -318,15 +328,36 @@ func runWorkspaceWatch(ctx context.Context, args []string) error {
 	if _, err := workspace.Load(path); err != nil {
 		return err
 	}
-	syncArgs := []string{"sync", "--workspace", filepath.Dir(path), "--timeout", timeout.String()}
-	if fs.NArg() == 1 {
-		syncArgs = append(syncArgs, fs.Arg(0))
-	}
+	syncArgs := workspaceSyncArguments(filepath.Dir(path), *timeout, fs.Arg(0), workspaceCompileOptions{NoSourceCapture: *noSourceCapture, NoCache: *noCache, NoPrune: *noPrune})
 	return watchWorkspace(ctx, *interval, func(ctx context.Context) error {
 		return runDirectCommandWithAdmission(ctx, "workspace", syncArgs, runWorkspaceSyncContext)
 	}, func(err error) {
 		fmt.Fprintln(os.Stderr, "Workspace watch: refresh failed; last good generations remain available. Retry after the polling interval.")
 	})
+}
+
+// workspaceCompileOptions are per-invocation compilation and lifecycle controls, never persistent grants.
+type workspaceCompileOptions struct {
+	NoSourceCapture bool
+	NoCache         bool
+	NoPrune         bool
+}
+
+func workspaceSyncArguments(root string, timeout time.Duration, selected string, options workspaceCompileOptions) []string {
+	args := []string{"sync", "--workspace", root, "--timeout", timeout.String()}
+	if options.NoSourceCapture {
+		args = append(args, "--no-source-capture")
+	}
+	if options.NoCache {
+		args = append(args, "--no-cache")
+	}
+	if options.NoPrune {
+		args = append(args, "--no-prune")
+	}
+	if selected != "" {
+		args = append(args, selected)
+	}
+	return args
 }
 
 func watchWorkspace(ctx context.Context, interval time.Duration, syncPass func(context.Context) error, report func(error)) error {
@@ -365,6 +396,13 @@ func compileWorkspaceSource(ctx context.Context, source workspace.Source, genera
 }
 
 func compileWorkspaceSourceUsing(ctx context.Context, source workspace.Source, generations string, scan func(context.Context, []string) error) (*workspace.Active, error) {
+	return compileWorkspaceSourceUsingOptions(ctx, source, generations, workspaceCompileOptions{}, scan)
+}
+
+func compileWorkspaceSourceUsingOptions(ctx context.Context, source workspace.Source, generations string, options workspaceCompileOptions, scan func(context.Context, []string) error) (*workspace.Active, error) {
+	if options.NoSourceCapture && source.Kind != "local" {
+		return nil, errors.New("--no-source-capture requires a local source; remote acquisition is not permitted")
+	}
 	root := source.LocalPath
 	if source.Kind == "git" {
 		if runtime.GOOS != "linux" {
@@ -380,6 +418,9 @@ func compileWorkspaceSourceUsing(ctx context.Context, source workspace.Source, g
 		return nil, err
 	}
 	beforeIdentity, err := os.Stat(root)
+	if options.NoSourceCapture {
+		beforeIdentity, err = workspaceInPlaceRootIdentity(root)
+	}
 	if err != nil {
 		return nil, &workspace.RefreshError{Code: "source_unavailable", Cause: err}
 	}
@@ -413,7 +454,7 @@ func compileWorkspaceSourceUsing(ctx context.Context, source workspace.Source, g
 	}()
 	atlas := filepath.Join(generation, "atlas")
 	scanRoot := root
-	if source.Kind == "local" {
+	if source.Kind == "local" && !options.NoSourceCapture {
 		captureParent := filepath.Join(generation, "capture")
 		if err := os.Mkdir(captureParent, 0700); err != nil {
 			return nil, err
@@ -433,6 +474,9 @@ func compileWorkspaceSourceUsing(ctx context.Context, source workspace.Source, g
 		}
 	}
 	args := []string{"--no-python", "--no-git-metadata", "--out", atlas, "--cache-dir", filepath.Join(filepath.Dir(generations), "cache"), "--runs-dir", filepath.Join(filepath.Dir(generations), "runs"), "--stage-workers", "1", "--stage-memory-mib", "512", "--max-files", strconv.Itoa(source.Limits.MaxFiles), "--max-repository-bytes", strconv.FormatInt(source.Limits.MaxRepositoryBytes, 10), "--max-file-bytes", strconv.FormatInt(source.Limits.MaxFileBytes, 10), "--max-text-bytes", strconv.FormatInt(source.Limits.MaxTextBytes, 10)}
+	if options.NoCache {
+		args = append(args, "--no-cache")
+	}
 	for _, exclude := range resolvedExcludes {
 		args = append(args, "--exclude", exclude)
 	}
@@ -451,10 +495,16 @@ func compileWorkspaceSourceUsing(ctx context.Context, source workspace.Source, g
 	}
 	_, after, err := workspaceFingerprint(ctx, source, root)
 	afterIdentity, statErr := os.Stat(root)
+	if options.NoSourceCapture {
+		afterIdentity, statErr = workspaceInPlaceRootIdentity(root)
+	}
 	if dataset.Manifest.ContentDigest != before.Digest {
 		return nil, &workspace.RefreshError{Code: "source_changed", Cause: errors.New("compiled snapshot does not match its captured inventory")}
 	}
 	sourceAdvanced := err != nil || statErr != nil || !os.SameFile(beforeIdentity, afterIdentity) || fingerprint != after
+	if options.NoSourceCapture && sourceAdvanced {
+		return nil, &workspace.RefreshError{Code: "source_changed", Cause: errors.New("local source changed during in-place scan; last good generation is retained")}
+	}
 	manifestDigest, err := workspaceManifestDigest(atlas)
 	if err != nil {
 		return nil, err
@@ -467,6 +517,29 @@ func compileWorkspaceSourceUsing(ctx context.Context, source workspace.Source, g
 	}
 	keep = true
 	return &workspace.Active{AtlasPath: atlas, SnapshotID: dataset.Manifest.ID, Generation: filepath.Base(generation), ManifestSHA256: manifestDigest, Fingerprint: fingerprint, CompilerVersion: version, SourceAdvanced: sourceAdvanced, ReviewedSecretFindings: reviewed}, nil
+}
+
+// The in-place path retains Capture's rejection of symlink traversal. Recheck
+// this identity after compilation because os.Stat alone could follow a new link.
+func workspaceInPlaceRootIdentity(root string) (os.FileInfo, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return nil, errors.New("in-place source must be an absolute canonical directory")
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	if resolved != root {
+		return nil, errors.New("in-place source cannot traverse symlinks")
+	}
+	identity, err := os.Lstat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !identity.IsDir() || identity.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("in-place source must remain a regular directory")
+	}
+	return identity, nil
 }
 
 func workspaceFingerprint(ctx context.Context, source workspace.Source, root string) (inventory.Result, string, error) {

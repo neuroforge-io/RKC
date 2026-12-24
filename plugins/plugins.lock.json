@@ -3,9 +3,9 @@
   "plugins": [
     {
       "id": "rkc.python-ast",
-      "version": "0.2.1",
-      "manifest_sha256": "472d8615bbcc0bd5f15d6cf742bb1d2b52b19abeea5a04fee7bbb538513c27af",
-      "artifact_sha256": "8d547e65df41f5e2d57b9f3fc88c9882a5f48530edd5677c51c39b14863e8912",
+      "version": "0.2.2",
+      "manifest_sha256": "aa7a2eb32f32e20d043b3e67cac8d0730d87935762f2ea8ae71619a0b73ac9c5",
+      "artifact_sha256": "f1d21cbd070af8759074479855875b91e403da0c652361e6be7f063ccf6fe32e",
       "runtime": "native-worker"
     }
   ]

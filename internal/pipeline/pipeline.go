@@ -82,6 +82,7 @@ type Options struct {
 
 	DisablePlugins    bool
 	DisablePythonAST  bool
+	PythonCompact     bool
 	DisableGoAST      bool
 	DisableTypeScript bool
 	DisableSCIP       bool
@@ -211,7 +212,7 @@ func scanSequential(ctx context.Context, opts Options) (rkcmodel.Bundle, rkcmode
 		Tool:     rkcmodel.ToolInfo{Name: "rkc", Version: firstNonEmpty(opts.ToolVersion, "development")},
 		Policy:   map[string]any{"max_file_bytes": opts.MaxFileBytes, "max_text_bytes": opts.MaxTextBytes, "max_repository_bytes": opts.MaxRepositoryBytes, "max_files": opts.MaxFiles, "excludes": uniqueSorted(opts.Excludes), "plugins": !opts.DisablePlugins, "frameworks": !opts.DisableFrameworks, "secret_scan": !opts.DisableSecretScan, "scip_semantic": len(scipInputs) > 0},
 		Metadata: metadata,
-	}, Artifacts: inv.Artifacts, Diagnostics: inv.Diagnostics}
+	}, Artifacts: detachedInventoryArtifacts(inv.Artifacts), Diagnostics: inv.Diagnostics}
 	bundle.Nodes = append(bundle.Nodes, rkcmodel.Node{ID: repositoryID, LogicalID: repositoryID, Kind: "repository", Name: rootName, QualifiedName: repositoryIdentity, Visibility: "repository", Attributes: map[string]any{"snapshot_id": snapshotID, "git_commit": gitInfo.Commit, "git_origin": gitInfo.Origin}})
 	for _, artifact := range bundle.Artifacts {
 		bundle.Nodes = append(bundle.Nodes, artifactNode(artifact))
@@ -227,7 +228,7 @@ func scanSequential(ctx context.Context, opts Options) (rkcmodel.Bundle, rkcmode
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	secretLiterals, sourceIdentities, err := collectSensitiveLiteralsAndIdentity(root, files)
+	secretLiterals, sourceIdentities, err := collectSensitiveLiteralsAndIdentityWithOptions(root, files, !opts.DisableSecretScan)
 	if err != nil {
 		return rkcmodel.Bundle{}, rkcmodel.Coverage{}, err
 	}
@@ -241,14 +242,14 @@ func scanSequential(ctx context.Context, opts Options) (rkcmodel.Bundle, rkcmode
 				for _, file := range pythonFiles {
 					legacy = append(legacy, plugin.FileRef{ID: file.ArtifactID, Path: file.Path, Language: file.Language, SHA256: file.SHA256, SizeBytes: file.SizeBytes})
 				}
-				fragment, runErr := plugin.RunPython(ctx, plugin.Request{SchemaVersion: rkcmodel.SchemaVersion, SnapshotID: snapshotID, Root: root, Files: legacy}, plugin.PythonOptions{
+				fragment, runErr := plugin.RunPythonSharded(ctx, plugin.Request{SchemaVersion: rkcmodel.SchemaVersion, SnapshotID: snapshotID, Root: root, Files: legacy, Compact: opts.PythonCompact}, plugin.PythonOptions{
 					Interpreter: opts.PythonInterpreter, Script: opts.PythonPlugin, Timeout: opts.PluginTimeout,
 					MaxOutputBytes: opts.PluginMaxOutput, MaxStderrBytes: opts.PluginMaxStderr,
 					MemoryLimitMiB: opts.PluginMemoryMiB, SwapLimitMiB: opts.PluginSwapMiB, ProcessLimit: opts.PluginProcessLimit,
 					RequireSandbox: opts.PluginSandboxRequired, DenyNetwork: opts.PluginDenyNetwork,
 					DenyProcessSpawn: opts.PluginDenyProcessSpawn, Builtin: opts.PythonPluginBuiltin,
 					ExpectedScriptSHA256: opts.PythonPluginSHA256,
-				})
+				}, plugin.DefaultPythonShardSize)
 				if runErr != nil {
 					bundle.Diagnostics = append(bundle.Diagnostics, adapterError("RKC-PY-2001", "rkc.python-ast", runErr))
 					if opts.FailClosedOnPluginError {
@@ -352,7 +353,7 @@ func scanSequential(ctx context.Context, opts Options) (rkcmodel.Bundle, rkcmode
 	dedupeBundle(&bundle)
 	resolveHeuristicEdges(&bundle)
 	dedupeBundle(&bundle)
-	sanitizeCanonicalBundle(&bundle, secretLiterals)
+	sanitizeCanonicalBundle(&bundle, secretLiterals, inv.Artifacts)
 	// The sequential oracle mirrors the staged value-flow pass so both paths
 	// produce byte-identical canonical output.
 	flowFragment, _, flowErr := flow.Analyze(ctx, flow.Options{
@@ -402,9 +403,10 @@ func scanSequential(ctx context.Context, opts Options) (rkcmodel.Bundle, rkcmode
 			}
 		}
 		return rkcmodel.Bundle{}, rkcmodel.Coverage{}, fmt.Errorf(
-			"canonical bundle validation failed with %d error diagnostic(s) (codes: %s)",
+			"canonical bundle validation failed with %d error diagnostic(s) (codes: %s) (redacted metadata: %s)",
 			errorCount,
 			validationErrorCodeSummary(report.Diagnostics, 8),
+			validationMetadataRedactionSummary(bundle),
 		)
 	}
 	coverage := rkcmodel.BuildCoverage(bundle)
@@ -451,7 +453,7 @@ func stableSnapshotID(
 		docparse.SourcePluginVersion,
 		// Redaction is part of canonical output, including structural receipts.
 		// Bind its recipe even when the current source contains no credentials.
-		secrets.StructuralRedactionVersion,
+		secrets.StructuralRedactionVersion, jsonschema.PluginVersion, fmt.Sprintf("python-compact=%t", opts.PythonCompact),
 	)
 	return rkcmodel.StableID("snapshot", parts...)
 }
@@ -466,6 +468,10 @@ func collectSensitiveLiterals(root string, files []pluginapi.FileRef) ([]string,
 }
 
 func collectSensitiveLiteralsAndIdentity(root string, files []pluginapi.FileRef) ([]string, map[string]sourceFileIdentity, error) {
+	return collectSensitiveLiteralsAndIdentityWithOptions(root, files, true)
+}
+
+func collectSensitiveLiteralsAndIdentityWithOptions(root string, files []pluginapi.FileRef, scanSecrets bool) ([]string, map[string]sourceFileIdentity, error) {
 	seen := map[string]struct{}{}
 	identities := make(map[string]sourceFileIdentity, len(files))
 	for _, file := range files {
@@ -474,8 +480,10 @@ func collectSensitiveLiteralsAndIdentity(root string, files []pluginapi.FileRef)
 			return nil, nil, fmt.Errorf("read source for canonical redaction: source changed after inventory or is unsafe for artifact %s", rkcmodel.StableID("artifact", file.Path))
 		}
 		identities[sourceIdentityKey(file)] = sourceFileIdentity{info: info}
-		for _, literal := range secrets.SensitiveLiterals(data, secrets.Scan(data)) {
-			seen[literal] = struct{}{}
+		if scanSecrets {
+			for _, literal := range secrets.SensitiveLiterals(data, secrets.Scan(data)) {
+				seen[literal] = struct{}{}
+			}
 		}
 	}
 	values := make([]string, 0, len(seen))
@@ -634,6 +642,14 @@ func handleFragment(bundle *rkcmodel.Bundle, fragment rkcmodel.Fragment, err err
 func adapterError(code, pluginID string, err error) rkcmodel.Diagnostic {
 	return rkcmodel.Diagnostic{ID: rkcmodel.StableID("diagnostic", code, pluginID, err.Error()), Severity: "error", Code: code, Message: err.Error(), Stage: "analysis", Plugin: pluginID}
 }
+
+// detachedInventoryArtifacts keeps the scanner's scalar custody bindings out of
+// the slice storage later reused by plugin merges and in-place deduplication.
+// This is a small in-memory metadata copy, not a captured source tree.
+func detachedInventoryArtifacts(artifacts []rkcmodel.Artifact) []rkcmodel.Artifact {
+	return append([]rkcmodel.Artifact(nil), artifacts...)
+}
+
 func mergeFragment(bundle *rkcmodel.Bundle, fragment rkcmodel.Fragment) {
 	bundle.Artifacts = append(bundle.Artifacts, fragment.Artifacts...)
 	bundle.Nodes = append(bundle.Nodes, fragment.Nodes...)
@@ -842,14 +858,15 @@ func resolutionRank(value string) int {
 }
 
 func resolveHeuristicEdges(bundle *rkcmodel.Bundle) {
-	byID := map[string]rkcmodel.Node{}
+	byID := make(map[string]*rkcmodel.Node, len(bundle.Nodes))
 	type symbolKey struct {
 		domain   string
 		spelling string
 	}
-	byName := map[symbolKey][]rkcmodel.Node{}
-	byQualified := map[symbolKey][]rkcmodel.Node{}
-	for _, node := range bundle.Nodes {
+	byName := map[symbolKey][]*rkcmodel.Node{}
+	byQualified := map[symbolKey][]*rkcmodel.Node{}
+	for i := range bundle.Nodes {
+		node := &bundle.Nodes[i]
 		byID[node.ID] = node
 		domain := heuristicResolutionDomain(node.Language)
 		if domain != "" && rkcmodel.IsSymbolKind(node.Kind) && node.Kind != "unresolved_symbol" {
@@ -890,21 +907,27 @@ func resolveHeuristicEdges(bundle *rkcmodel.Bundle) {
 			continue
 		}
 		type candidateMatch struct {
-			node  rkcmodel.Node
+			node  *rkcmodel.Node
 			proof string
 		}
-		matches := []candidateMatch{}
+		matches := make([]candidateMatch, 0, 2)
 		if strings.IndexAny(spelling, "./:#") >= 0 {
 			// A qualified spelling carries information that must not be thrown
 			// away. Without a compiler/import binding, only the exact qualified
 			// identity is strong enough for a syntax-inferred relationship.
 			for _, candidate := range byQualified[symbolKey{domain: targetDomain, spelling: spelling}] {
 				matches = append(matches, candidateMatch{node: candidate, proof: "exact_qualified"})
+				if len(matches) > 1 {
+					break
+				}
 			}
 		} else {
 			for _, candidate := range byName[symbolKey{domain: targetDomain, spelling: spelling}] {
 				if proof, ok := heuristicSharedScopeProof(scopes, *edge, caller, candidate); ok {
 					matches = append(matches, candidateMatch{node: candidate, proof: proof})
+					if len(matches) > 1 {
+						break
+					}
 				}
 			}
 		}
@@ -943,12 +966,12 @@ type heuristicScopeResult struct {
 }
 
 type heuristicScopeIndex struct {
-	nodes   map[string]rkcmodel.Node
+	nodes   map[string]*rkcmodel.Node
 	parents map[string][]string
 	cache   map[string]heuristicScopeResult
 }
 
-func newHeuristicScopeIndex(bundle *rkcmodel.Bundle, nodes map[string]rkcmodel.Node) *heuristicScopeIndex {
+func newHeuristicScopeIndex(bundle *rkcmodel.Bundle, nodes map[string]*rkcmodel.Node) *heuristicScopeIndex {
 	index := &heuristicScopeIndex{
 		nodes: nodes, parents: map[string][]string{}, cache: map[string]heuristicScopeResult{},
 	}
@@ -1011,7 +1034,7 @@ func (index *heuristicScopeIndex) resolve(id string, visiting map[string]struct{
 	return result
 }
 
-func heuristicSharedScopeProof(index *heuristicScopeIndex, edge rkcmodel.Edge, caller, candidate rkcmodel.Node) (string, bool) {
+func heuristicSharedScopeProof(index *heuristicScopeIndex, edge rkcmodel.Edge, caller, candidate *rkcmodel.Node) (string, bool) {
 	callerScopes := index.scopes(caller.ID)
 	candidateScopes := index.scopes(candidate.ID)
 	if !callerScopes.valid || !candidateScopes.valid {

@@ -54,3 +54,52 @@ func TestAnalyzeDetectsOversizedDuplicatesFamiliesOrphansAndCycles(t *testing.T)
 		t.Fatalf("unexpected markdown:\n%s", md)
 	}
 }
+
+func TestAnalyzeDetectsNearDuplicatesAndSymbolOverlaps(t *testing.T) {
+	shinglesA := []any{"s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08"}
+	shinglesB := []any{"s01", "s02", "s03", "s04", "s05", "s06", "s07", "s09"} // Jaccard = 7/9 = 0.7778 >= 0.70
+	shinglesC := []any{"z01", "z02", "z03", "z04", "z05", "z06"}
+
+	bundle := rkcmodel.Bundle{
+		Snapshot: rkcmodel.Snapshot{ID: "rkc:snapshot:neardup0123456789abcdef"},
+		Artifacts: []rkcmodel.Artifact{
+			{ID: "a1", Path: "src/solver_alpha.py", Language: "python", LineCount: 180, SizeBytes: 5000, SHA256: "1111111111111111", Text: true},
+			{ID: "a2", Path: "src/solver_beta.py", Language: "python", LineCount: 160, SizeBytes: 4800, SHA256: "2222222222222222", Text: true},
+			{ID: "a3", Path: "src/unrelated.py", Language: "python", LineCount: 100, SizeBytes: 2500, SHA256: "3333333333333333", Text: true},
+		},
+		Nodes: []rkcmodel.Node{
+			{ID: "m1", Kind: "module", Name: "solver_alpha", ArtifactID: "a1", Attributes: map[string]any{"ast_shingles": shinglesA}},
+			{ID: "m2", Kind: "module", Name: "solver_beta", ArtifactID: "a2", Attributes: map[string]any{"ast_shingles": shinglesB}},
+			{ID: "m3", Kind: "module", Name: "unrelated", ArtifactID: "a3", Attributes: map[string]any{"ast_shingles": shinglesC}},
+			{ID: "f1", Kind: "function", Name: "solve_equation", Signature: "def solve_equation(expr)", ArtifactID: "a1", PublicSurface: true, Source: &rkcmodel.SourceRange{Path: "src/solver_alpha.py", StartLine: 10, EndLine: 60}, Attributes: map[string]any{"ast_fingerprint": "fp_shared", "ast_shingles": shinglesA}},
+			{ID: "f2", Kind: "function", Name: "solve_equation", Signature: "def solve_equation(expr)", ArtifactID: "a2", PublicSurface: true, Source: &rkcmodel.SourceRange{Path: "src/solver_beta.py", StartLine: 12, EndLine: 58}, Attributes: map[string]any{"ast_fingerprint": "fp_shared", "ast_shingles": shinglesB}},
+		},
+	}
+
+	rep := Analyze(bundle, nil, Options{MaxLOC: 500, Limit: 20, PathPrefix: "src/"})
+	if rep.Summary.NearDuplicateClusterCount < 1 {
+		t.Fatalf("expected near-duplicate cluster, got %+v", rep.NearDuplicateClusters)
+	}
+	foundMod := false
+	for _, c := range rep.NearDuplicateClusters {
+		if c.Kind == "module" && c.Similarity >= NearDuplicateJaccardThreshold && len(c.Paths) == 2 {
+			foundMod = true
+			if c.RecoverableLOC != 160 {
+				t.Fatalf("expected recoverable_loc=160, got %d", c.RecoverableLOC)
+			}
+			if len(c.SharedSymbols) != 1 || c.SharedSymbols[0] != "solve_equation" {
+				t.Fatalf("expected shared symbol solve_equation, got %+v", c.SharedSymbols)
+			}
+		}
+	}
+	if !foundMod {
+		t.Fatalf("module near-duplicate cluster not found: %+v", rep.NearDuplicateClusters)
+	}
+	if rep.Summary.SymbolOverlapClusterCount != 1 {
+		t.Fatalf("expected 1 symbol overlap cluster, got %d (%+v)", rep.Summary.SymbolOverlapClusterCount, rep.SymbolOverlapClusters)
+	}
+	ov := rep.SymbolOverlapClusters[0]
+	if ov.SymbolName != "solve_equation" || !ov.StructuralSimilar || ov.ModuleCount != 2 {
+		t.Fatalf("unexpected symbol overlap: %+v", ov)
+	}
+}

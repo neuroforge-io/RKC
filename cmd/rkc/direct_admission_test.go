@@ -48,6 +48,7 @@ func TestDirectCommandAdmissionSelectsExactlyOneExecutionPath(t *testing.T) {
 		{name: "Linux scan reuses an already proven current process", command: "scan", args: []string{"--no-python", "."}, platform: "linux", wantPrepare: 1, wantProtected: 1, wantLocal: 1},
 		{name: "Linux quickstart reuses an already proven current process", command: "quickstart", args: []string{"."}, platform: "linux", wantPrepare: 1, wantProtected: 1, wantLocal: 1},
 		{name: "scan child proves envelope", command: "scan", args: []string{"--no-plugins", "."}, platform: "linux", guardedChild: "scan", wantRequire: 1, wantProtected: 1, wantLocal: 1},
+		{name: "scan python-sharded admitted", command: "scan", args: []string{"--python-sharded", "."}, platform: "linux", wantPrepare: 1, wantProtected: 1, wantLocal: 1},
 		{name: "quickstart child proves envelope", command: "quickstart", args: []string{"."}, platform: "linux", guardedChild: "quickstart", wantRequire: 1, wantProtected: 1, wantLocal: 1},
 		{name: "open child proves envelope", command: "quickstart", args: []string{"."}, platform: "linux", guardedOpenChild: true, wantRequire: 1, wantProtected: 1, wantLocal: 1},
 		{name: "child cannot recurse after proof failure", command: "scan", args: []string{"--no-python", "."}, platform: "linux", guardedChild: "scan", requireError: sentinel, wantRequire: 1, wantError: "protected scan child", wantWrapped: true},

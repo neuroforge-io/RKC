@@ -56,6 +56,7 @@ type Request struct {
 	SnapshotID    string    `json:"snapshot_id"`
 	Root          string    `json:"root"`
 	Files         []FileRef `json:"files"`
+	Compact       bool      `json:"compact,omitempty"`
 }
 
 // PythonOptions configures the digest-pinned built-in Python adapter. Nonempty

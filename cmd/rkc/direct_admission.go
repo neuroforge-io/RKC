@@ -325,11 +325,11 @@ func guardedDirectEnvironment(command string) []string {
 
 var scanAdmissionBooleanFlags = map[string]struct{}{
 	"allow-file-url": {}, "fail-on-errors": {}, "force": {}, "include-sources": {},
-	"json": {}, "keep-materialized": {}, "no-cache": {}, "no-env-keys": {},
+	"json": {}, "keep-materialized": {}, "no-cache": {}, "no-docs": {}, "no-env-keys": {},
 	"no-frameworks": {}, "no-go": {}, "no-git-metadata": {}, "no-integrations": {}, "no-json-schema": {},
-	"no-jsonl-graph": {}, "no-manifests": {}, "no-markdown": {}, "no-openapi": {},
+	"no-jsonl-graph": {}, "no-manifests": {}, "no-markdown": {}, "no-notebook": {}, "no-openapi": {},
 	"no-plugins": {}, "no-python": {}, "no-search-index": {}, "no-secret-scan": {},
-	"no-static-site": {}, "no-typescript": {}, "submodules": {},
+	"no-static-site": {}, "no-typescript": {}, "python-sharded": {}, "python-compact": {}, "submodules": {},
 	"scip-no-pin-check":            {},
 	"unsafe-include-secret-values": {},
 }
@@ -398,7 +398,7 @@ func validateDirectCommandAdmission(command string, args []string) (bool, error)
 			return false, errors.New("direct workspace admission requires the sync subcommand")
 		}
 		args = args[1:]
-		booleanFlags = map[string]struct{}{}
+		booleanFlags = map[string]struct{}{"no-source-capture": {}, "no-cache": {}, "no-prune": {}}
 		valueFlags = map[string]struct{}{"workspace": {}, "timeout": {}}
 	case "scan":
 		booleanFlags = scanAdmissionBooleanFlags
@@ -462,7 +462,7 @@ func validateDirectCommandAdmission(command string, args []string) (bool, error)
 		if hasValue {
 			parsed, err := strconv.ParseBool(rawValue)
 			if err != nil {
-				if name == "no-python" || name == "no-plugins" || name == "python" {
+				if name == "no-python" || name == "no-plugins" || name == "python" || name == "python-sharded" {
 					if command == "scan" {
 						return false, fmt.Errorf(
 							"invalid --%s value %q: %w; safe command: rkc scan --no-python [options] <repository>",
@@ -481,7 +481,7 @@ func validateDirectCommandAdmission(command string, args []string) (bool, error)
 			}
 			value = parsed
 		}
-		if name == "no-python" || name == "no-plugins" || name == "python" {
+		if name == "no-python" || name == "no-plugins" || name == "python" || name == "python-sharded" {
 			values[name] = value
 			present[name] = true
 		}
@@ -490,8 +490,9 @@ func validateDirectCommandAdmission(command string, args []string) (bool, error)
 	if command == "scan" {
 		pythonDisabled := present["no-python"] && values["no-python"]
 		pluginsDisabled := present["no-plugins"] && values["no-plugins"]
-		if !pythonDisabled && !pluginsDisabled {
-			return false, errors.New("direct scan requires an explicit final --no-python=true or --no-plugins=true before the repository path until the Python adapter and parent scan can prove one aggregate resource ceiling; use: rkc scan --no-python [options] <repository>")
+		pythonSharded := present["python-sharded"] && values["python-sharded"]
+		if !pythonDisabled && !pluginsDisabled && !pythonSharded {
+			return false, errors.New("direct scan requires an explicit final --no-python=true, --no-plugins=true, or --python-sharded=true before the repository path until the Python adapter and parent scan can prove one aggregate resource ceiling; use: rkc scan --no-python [options] <repository>")
 		}
 		return false, nil
 	}

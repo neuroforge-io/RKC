@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/neuroforge-io/RKC/internal/docparse"
+	"github.com/neuroforge-io/RKC/internal/framework/jsonschema"
 	"github.com/neuroforge-io/RKC/internal/security/secrets"
 	"github.com/neuroforge-io/RKC/pkg/rkcmodel"
 )
@@ -20,7 +21,7 @@ func TestSnapshotIdentityBindsSourceProducerContract(t *testing.T) {
 	oldProducerID := rkcmodel.StableID("snapshot", append(append([]string(nil), recipeInputs...), "0.1.0")...)
 	producerInputs := append(append([]string(nil), recipeInputs...), docparse.SourcePluginVersion)
 	oldRedactionID := rkcmodel.StableID("snapshot", producerInputs...)
-	currentProducerID := rkcmodel.StableID("snapshot", append(producerInputs, secrets.StructuralRedactionVersion)...)
+	currentProducerID := rkcmodel.StableID("snapshot", append(producerInputs, secrets.StructuralRedactionVersion, jsonschema.PluginVersion, "python-compact=false")...)
 	for _, admission := range []string{"enabled", "frameworks disabled", "external plugins disabled"} {
 		t.Run(admission, func(t *testing.T) {
 			current := options
@@ -31,5 +32,13 @@ func TestSnapshotIdentityBindsSourceProducerContract(t *testing.T) {
 				t.Fatalf("source producer contract omitted or conditional: got %s; legacy %s; old producer %s; current producer %s", id, legacyID, oldProducerID, currentProducerID)
 			}
 		})
+	}
+}
+
+func TestPythonObservationProfilesHaveDistinctSnapshots(t *testing.T) {
+	full := stableSnapshotID("repo", "commit", "inventory", "", "", "", Options{})
+	compact := stableSnapshotID("repo", "commit", "inventory", "", "", "", Options{PythonCompact: true})
+	if full == compact {
+		t.Fatal("compact extraction cannot represent a full graph")
 	}
 }

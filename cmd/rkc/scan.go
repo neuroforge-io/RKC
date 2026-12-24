@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,7 +71,9 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 	pluginOutput := fs.Int64("plugin-output-bytes", cfg.Plugins.MaximumOutputBytes, "maximum plugin stdout bytes")
 	noPlugins := fs.Bool("no-plugins", !cfg.Plugins.Enabled, "disable all language adapters; direct scan requires this or --no-python")
 	noGitMetadata := fs.Bool("no-git-metadata", false, "skip the Git metadata helper and record Git provenance as unavailable")
-	noPython := fs.Bool("no-python", !cfg.Plugins.PythonAST.Enabled, "disable the Python syntax adapter; direct scan requires this or --no-plugins")
+	noPython := fs.Bool("no-python", !cfg.Plugins.PythonAST.Enabled, "disable the Python syntax adapter; direct scan requires this, --no-plugins, or --python-sharded")
+	pythonSharded := fs.Bool("python-sharded", false, "enable bounded parallel sharded Python AST extraction under direct scan admission")
+	pythonCompact := fs.Bool("python-compact", false, "omit Python methods, private functions, tests and calls for a smaller inventory")
 	noGo := fs.Bool("no-go", !cfg.Plugins.GoAST.Enabled, "disable the Go syntax adapter")
 	noTypeScript := fs.Bool("no-typescript", !cfg.Plugins.TypeScriptSyntax.Enabled, "disable the JavaScript and TypeScript syntax adapter")
 	scipIndexes := stringList{}
@@ -96,6 +99,8 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 	noJSONLGraph := fs.Bool("no-jsonl-graph", !cfg.Exports.JSONLGraph, "omit per-record JSONL graph exports; bundle.json remains canonical")
 	noSearchIndex := fs.Bool("no-search-index", !cfg.Exports.SearchIndex || !cfg.Search.Enabled, "omit the persisted lexical search index")
 	noIntegrations := fs.Bool("no-integrations", !cfg.Exports.Integrations, "omit SARIF, GraphML, Mermaid, and CSV integration exports")
+	noDocs := fs.Bool("no-docs", !cfg.Documentation.DeterministicTemplates, "omit generated per-symbol Markdown documentation files")
+	noNotebook := fs.Bool("no-notebook", false, "omit generated NotebookLM Markdown pack exports")
 	notebookPackBytes := fs.Int("notebook-pack-bytes", cfg.Exports.NotebookPackBytes, "hard maximum bytes for each NotebookLM pack")
 	force := fs.Bool("force", false, "replace an existing generated output directory")
 	jsonSummary := fs.Bool("json", false, "print machine-readable summary")
@@ -124,6 +129,12 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 	}
 	if *stageMemory < 128 {
 		return errors.New("--stage-memory-mib must be at least 128")
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		targetBytes := (*stageMemory * 1024 * 1024 * 4) / 5
+		if current := debug.SetMemoryLimit(-1); current <= 0 || targetBytes < current {
+			debug.SetMemoryLimit(targetBytes)
+		}
 	}
 	if *databasePath != "" && *stateDir != "" {
 		return errors.New("--database and --state-dir are mutually exclusive")
@@ -307,6 +318,12 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 			return err
 		}
 	}
+	if *pythonSharded && (*noPlugins || *noPython) {
+		return errors.New("--python-sharded requires enabled plugins and Python AST")
+	}
+	if *pythonCompact && (*noPlugins || *noPython) {
+		return errors.New("--python-compact requires enabled plugins and Python AST")
+	}
 	pluginPath := strings.TrimSpace(*pythonPlugin)
 	pythonPluginBuiltin := false
 	pythonPluginSHA256 := ""
@@ -417,7 +434,7 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 		PluginMemoryMiB: cfg.Plugins.MemoryLimitMiB, PluginSwapMiB: cfg.Plugins.MemorySwapLimitMiB,
 		PluginProcessLimit: cfg.Plugins.ProcessLimit, PluginSandboxRequired: cfg.Plugins.NativeWorkerSandbox == "required",
 		PluginDenyNetwork: !cfg.Plugins.AllowNetwork, PluginDenyProcessSpawn: !cfg.Plugins.AllowProcessSpawn,
-		PythonPluginBuiltin: pythonPluginBuiltin, PythonPluginSHA256: pythonPluginSHA256,
+		PythonCompact: *pythonCompact, PythonPluginBuiltin: pythonPluginBuiltin, PythonPluginSHA256: pythonPluginSHA256,
 		FailClosedOnPluginError: cfg.Analysis.FailClosedOnPluginError,
 		DisablePlugins:          *noPlugins, DisablePythonAST: *noPython, DisableGoAST: *noGo, DisableTypeScript: *noTypeScript,
 		DisableFrameworks: *noFrameworks, DisableMarkdown: *noMarkdown, DisableOpenAPI: *noOpenAPI,
@@ -494,6 +511,7 @@ func runScanWithSource(ctx context.Context, args []string, importedSource *guiSo
 		Root: rootAbs, NotebookMaxSize: *notebookPackBytes, IncludeSources: *includeSources,
 		DisableStaticSite: *noStaticSite, DisableJSONLGraph: *noJSONLGraph,
 		DisableSearchIndex: *noSearchIndex, DisableIntegrations: *noIntegrations,
+		DisableDocs: *noDocs, DisableNotebook: *noNotebook,
 		UnsafeIncludeSecrets: *unsafeIncludeSecrets,
 		SourceFiles:          sourceFiles, SourceIdentities: sourceIdentities,
 	})

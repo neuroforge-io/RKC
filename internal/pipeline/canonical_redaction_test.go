@@ -152,7 +152,7 @@ func TestCanonicalReceiptCopiesRequireMatchingTypedArtifactMetadata(t *testing.T
 			}
 			bundle := rkcmodel.Bundle{Artifacts: []rkcmodel.Artifact{artifact}, Documents: []rkcmodel.Document{document},
 				Nodes: []rkcmodel.Node{{ID: "ordinary-node", Attributes: map[string]any{"sha256": digest, "kind": "function"}}}}
-			sanitizeCanonicalBundle(&bundle, []string{digest, "function"})
+			sanitizeCanonicalBundle(&bundle, []string{digest, "function"}, detachedInventoryArtifacts(bundle.Artifacts))
 			got := bundle.Documents[0].Attributes
 			if (kind == "valid source" || kind == "valid markdown") != (got["source_sha256"] == digest) {
 				t.Fatalf("source receipt scope incorrect for %s: %+v", kind, got)

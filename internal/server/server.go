@@ -18,6 +18,7 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,6 +123,10 @@ func Load(outputRoot string) (*Dataset, error) {
 			return nil, err
 		}
 	}
+	// Release the raw bundle.json buffer immediately after decoding so subsequent
+	// index construction does not hold both raw JSON and decoded structs in RAM.
+	delete(integrity.files, "bundle.json")
+	runtime.GC()
 	var manifest model.Snapshot
 	if err := integrity.readJSON(root, "rkc.manifest.json", &manifest); err != nil {
 		return nil, fmt.Errorf("load manifest: %w", err)
@@ -208,6 +213,17 @@ func Load(outputRoot string) (*Dataset, error) {
 		dataset.EvidenceByID[evidence.ID] = evidence
 	}
 	return dataset, nil
+}
+
+// ReleaseBrowserOnlyState clears embedded browser assets and HTTP pagination
+// caches not required by headless MCP tool servers.
+func (d *Dataset) ReleaseBrowserOnlyState() {
+	if d == nil {
+		return
+	}
+	d.staticSite = nil
+	d.staticSiteTrusted = false
+	d.pagination = nil
 }
 
 type datasetExportFile struct {

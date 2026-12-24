@@ -14,12 +14,38 @@ import json
 import os
 import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 PLUGIN_NAME = "rkc.python-ast"
-PLUGIN_VERSION = "0.2.1"
+PLUGIN_VERSION = "0.2.2"
+SHINGLE_WINDOW = 4
+SHINGLE_SKETCH_SIZE = 16
+
+
+_SKIP_AST_NODES = frozenset({"Load", "Store", "Del", "alias", "arg", "keyword"})
+
+
+def structural_fingerprint(tree: ast.AST) -> tuple[str, list[str]]:
+    """Compute a normalized AST node-type shingle sketch for near-duplicate clustering."""
+    tokens = [
+        name
+        for sub in ast.walk(tree)
+        if (name := sub.__class__.__name__) not in _SKIP_AST_NODES
+    ]
+    if not tokens:
+        return "", []
+    if len(tokens) < SHINGLE_WINDOW:
+        unique_windows = {"|".join(tokens)}
+    else:
+        w = SHINGLE_WINDOW
+        unique_windows = {"|".join(tokens[i : i + w]) for i in range(len(tokens) - w + 1)}
+    blake2b = hashlib.blake2b
+    ordered = sorted(blake2b(win.encode("ascii"), digest_size=6).hexdigest() for win in unique_windows)
+    sketch = ordered[:SHINGLE_SKETCH_SIZE]
+    fp = hashlib.sha256("|".join(ordered).encode("ascii")).hexdigest()[:24]
+    return fp, sketch
 
 
 def stable_id(namespace: str, *parts: str) -> str:
@@ -171,6 +197,9 @@ class Context:
     edges: list[dict[str, Any]]
     evidence: list[dict[str, Any]]
     diagnostics: list[dict[str, Any]]
+    seen_node_ids: set[str] = field(default_factory=set)
+    module_evidence_id: str = ""
+    compact: bool = False
 
     def add_evidence(self, method: str, node: ast.AST, detail: str, kind: str = "declared", confidence: float = 1.0) -> str:
         source = source_range(self.path, node, self.artifact_id)
@@ -189,24 +218,26 @@ class Context:
         return item_id
 
     def add_edge(self, kind: str, source: str, target: str, resolution: str, evidence_ids: Iterable[str] = (), attributes: dict[str, Any] | None = None) -> None:
-        self.edges.append(
-            {
-                "id": edge_id(kind, source, target),
-                "kind": kind,
-                "from": source,
-                "to": target,
-                "resolution": resolution,
-                "confidence": 0.7 if resolution == "unresolved" else 1.0,
-                "producer": PLUGIN_NAME,
-                "evidence_ids": list(evidence_ids),
-                "attributes": attributes or {},
-            }
-        )
+        edge: dict[str, Any] = {
+            "id": edge_id(kind, source, target),
+            "kind": kind,
+            "from": source,
+            "to": target,
+            "resolution": resolution,
+            "confidence": 0.7 if resolution == "unresolved" else 1.0,
+            "producer": PLUGIN_NAME,
+            "evidence_ids": [eid for eid in evidence_ids if eid],
+        }
+        if attributes:
+            edge["attributes"] = attributes
+        self.edges.append(edge)
 
 
 def make_placeholder(ctx: Context, kind: str, name: str, namespace: str) -> str:
-    placeholder_id = node_id(kind, ctx.path, f"{namespace}:{name}")
-    if not any(item["id"] == placeholder_id for item in ctx.nodes):
+    scope_path = "" if (kind == "external_dependency" and not name.startswith(".")) else ctx.path
+    placeholder_id = node_id(kind, scope_path, f"{namespace}:{name}")
+    if placeholder_id not in ctx.seen_node_ids and not any(item["id"] == placeholder_id for item in ctx.nodes):
+        ctx.seen_node_ids.add(placeholder_id)
         ctx.nodes.append(
             {
                 "id": placeholder_id,
@@ -240,30 +271,36 @@ class Extractor(ast.NodeVisitor):
         return self.parents[-1][2]
 
     def visit_ClassDef(self, node: ast.ClassDef) -> Any:
+        if self.ctx.compact and self.ctx.path.startswith("tests/"):
+            return None
         qualified = f"{self.parent_name}.{node.name}"
         item_id = node_id("class", self.ctx.path, qualified)
-        ev = self.ctx.add_evidence("python.ast.class", node, qualified)
-        self.ctx.nodes.append(
-            {
-                "id": item_id,
-                "logical_id": stable_id("logical", "python", "class", qualified),
-                "kind": "class",
-                "name": node.name,
-                "qualified_name": qualified,
-                "signature": f"class {node.name}({', '.join(unparse(base) for base in node.bases)})" if node.bases else f"class {node.name}",
-                "language": "python",
-                "visibility": visibility(node.name),
-                "public_surface": visibility(node.name) == "public",
-                "artifact_id": self.ctx.artifact_id,
-                "source": source_range(self.ctx.path, node, self.ctx.artifact_id),
-                "evidence_ids": [ev],
-                "attributes": {
-                    "docstring": ast.get_docstring(node) or "",
-                    "decorators": [unparse(item) for item in node.decorator_list],
-                    "bases": [unparse(item) for item in node.bases],
-                },
-            }
-        )
+        ev = self.ctx.module_evidence_id if (self.ctx.compact and self.ctx.module_evidence_id) else self.ctx.add_evidence("python.ast.class", node, qualified)
+        class_attrs: dict[str, Any] = {}
+        doc = (ast.get_docstring(node) or "").strip()
+        if doc:
+            class_attrs["docstring"] = doc[:160] if self.ctx.compact else doc
+        if node.decorator_list:
+            class_attrs["decorators"] = [unparse(item) for item in node.decorator_list]
+        if node.bases:
+            class_attrs["bases"] = [unparse(item) for item in node.bases]
+        class_node: dict[str, Any] = {
+            "id": item_id,
+            "logical_id": stable_id("logical", "python", "class", qualified),
+            "kind": "class",
+            "name": node.name,
+            "qualified_name": qualified,
+            "signature": f"class {node.name}({', '.join(unparse(base) for base in node.bases)})" if node.bases else f"class {node.name}",
+            "language": "python",
+            "visibility": visibility(node.name),
+            "public_surface": visibility(node.name) == "public",
+            "artifact_id": self.ctx.artifact_id,
+            "source": source_range(self.ctx.path, node, self.ctx.artifact_id),
+            "evidence_ids": [ev],
+        }
+        if class_attrs:
+            class_node["attributes"] = class_attrs
+        self.ctx.nodes.append(class_node)
         self.ctx.add_edge("contains", self.parent_id, item_id, "declared", [ev])
         for base in node.bases:
             base_name = unparse(base)
@@ -277,33 +314,49 @@ class Extractor(ast.NodeVisitor):
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> Any:
         in_class = self.parent_kind == "class"
         kind = "method" if in_class else ("test" if node.name.startswith("test_") else "function")
+        vis = visibility(node.name)
+        if self.ctx.compact:
+            if in_class or kind == "test" or self.ctx.path.startswith("tests/") or vis != "public":
+                return None
         qualified = f"{self.parent_name}.{node.name}"
         item_id = node_id(kind, self.ctx.path, qualified)
         signature, arguments = signature_for_function(node)
-        ev = self.ctx.add_evidence("python.ast.function", node, qualified)
-        self.ctx.nodes.append(
-            {
-                "id": item_id,
-                "logical_id": stable_id("logical", "python", kind, qualified),
-                "kind": kind,
-                "name": node.name,
-                "qualified_name": qualified,
-                "signature": signature,
-                "language": "python",
-                "visibility": visibility(node.name),
-                "public_surface": visibility(node.name) == "public",
-                "artifact_id": self.ctx.artifact_id,
-                "source": source_range(self.ctx.path, node, self.ctx.artifact_id),
-                "evidence_ids": [ev],
-                "attributes": {
-                    "arguments": arguments,
-                    "returns": unparse(node.returns),
-                    "docstring": ast.get_docstring(node) or "",
-                    "decorators": [unparse(item) for item in node.decorator_list],
-                    "async": isinstance(node, ast.AsyncFunctionDef),
-                },
-            }
-        )
+        ev = self.ctx.module_evidence_id if self.ctx.compact else self.ctx.add_evidence("python.ast.function", node, qualified)
+        span_lines = int(getattr(node, "end_lineno", 0) or 0) - int(getattr(node, "lineno", 0) or 0) + 1
+        ast_fp, ast_shingles = structural_fingerprint(node) if (kind != "test" and vis == "public" and span_lines >= 8 and not self.ctx.path.startswith("tests/")) else ("", [])
+        attrs: dict[str, Any] = {}
+        if not self.ctx.compact:
+            attrs.update(arguments=arguments, docstring=ast.get_docstring(node) or "",
+                         returns=unparse(node.returns), decorators=[unparse(item) for item in node.decorator_list])
+            attrs["async"] = isinstance(node, ast.AsyncFunctionDef)
+        elif kind != "test" and vis == "public":
+            returns = unparse(node.returns)
+            if returns:
+                attrs["returns"] = returns
+            if node.decorator_list:
+                attrs["decorators"] = [unparse(item) for item in node.decorator_list]
+        if isinstance(node, ast.AsyncFunctionDef):
+            attrs["async"] = True
+        if ast_fp:
+            attrs["ast_fingerprint"] = ast_fp
+            attrs["ast_shingles"] = ast_shingles
+        fn_node: dict[str, Any] = {
+            "id": item_id,
+            "logical_id": stable_id("logical", "python", kind, qualified),
+            "kind": kind,
+            "name": node.name,
+            "qualified_name": qualified,
+            "signature": signature,
+            "language": "python",
+            "visibility": vis,
+            "public_surface": vis == "public",
+            "artifact_id": self.ctx.artifact_id,
+            "source": source_range(self.ctx.path, node, self.ctx.artifact_id),
+            "evidence_ids": [ev],
+        }
+        if attrs:
+            fn_node["attributes"] = attrs
+        self.ctx.nodes.append(fn_node)
         self.ctx.add_edge("contains", self.parent_id, item_id, "declared", [ev])
         self.parents.append((item_id, qualified, kind))
         self.callers.append(item_id)
@@ -319,27 +372,35 @@ class Extractor(ast.NodeVisitor):
         return self._visit_function(node)
 
     def visit_Import(self, node: ast.Import) -> Any:
-        ev = self.ctx.add_evidence("python.ast.import", node, unparse(node))
+        ev_list = [self.ctx.module_evidence_id if self.ctx.compact else self.ctx.add_evidence("python.ast.import", node, unparse(node))]
         for alias in node.names:
+            top_pkg = alias.name.split(".", 1)[0]
+            if self.ctx.compact and top_pkg in sys.stdlib_module_names:
+                continue
             target = make_placeholder(self.ctx, "external_dependency", alias.name, "import")
-            self.ctx.add_edge("imports", self.ctx.module_id, target, "declared", [ev], {"alias": alias.asname or ""})
+            edge_attrs = {"alias": alias.asname} if alias.asname else None
+            self.ctx.add_edge("imports", self.ctx.module_id, target, "declared", ev_list, edge_attrs)
         return None
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> Any:
-        ev = self.ctx.add_evidence("python.ast.import", node, unparse(node))
         module = "." * node.level + (node.module or "")
+        if self.ctx.compact and module == "__future__":
+            return None
+        ev_list = [self.ctx.module_evidence_id if self.ctx.compact else self.ctx.add_evidence("python.ast.import", node, unparse(node))]
+        top_pkg = "" if node.level > 0 else (node.module or "").split(".", 1)[0]
+        if self.ctx.compact and top_pkg and top_pkg in sys.stdlib_module_names:
+            return None
         target = make_placeholder(self.ctx, "external_dependency", module, "import")
-        self.ctx.add_edge(
-            "imports",
-            self.ctx.module_id,
-            target,
-            "declared",
-            [ev],
-            {"names": [alias.name for alias in node.names], "aliases": [alias.asname or "" for alias in node.names]},
-        )
+        names = [alias.name for alias in node.names]
+        edge_attrs: dict[str, Any] = {"names": names} if names else {}
+        if any(alias.asname for alias in node.names):
+            edge_attrs["aliases"] = [alias.asname or "" for alias in node.names]
+        self.ctx.add_edge("imports", self.ctx.module_id, target, "declared", ev_list, edge_attrs)
         return None
 
     def visit_Call(self, node: ast.Call) -> Any:
+        if self.ctx.compact:
+            return None
         if self.callers:
             spelling = callee_name(node)
             target = make_placeholder(self.ctx, "unresolved_symbol", spelling, "call")
@@ -442,7 +503,7 @@ def read_verified_source(root: Path, file_ref: dict[str, Any]) -> bytes:
     return bytes(content)
 
 
-def process_file(file_ref: dict[str, Any], source_bytes: bytes) -> dict[str, list[dict[str, Any]]]:
+def process_file(file_ref: dict[str, Any], source_bytes: bytes, compact: bool = False) -> dict[str, list[dict[str, Any]]]:
     path = canonical_file_path(file_ref["path"])
     artifact_id = str(file_ref["id"])
     nodes: list[dict[str, Any]] = []
@@ -470,14 +531,26 @@ def process_file(file_ref: dict[str, Any], source_bytes: bytes) -> dict[str, lis
         )
         return {"nodes": nodes, "edges": edges, "evidence": evidence, "diagnostics": diagnostics}
 
-    module_ev = evidence_id("python.ast.module", path, 1, max(1, len(source.splitlines())), module_qualified)
+    line_count = max(1, source.count("\n") + (1 if source and not source.endswith("\n") else 0))
+    # Release raw source string immediately after AST parse to bound worker RSS.
+    source = ""
+    mod_fp, mod_shingles = structural_fingerprint(tree) if not (compact and path.startswith("tests/")) else ("", [])
+    mod_attrs: dict[str, Any] = {}
+    mod_doc = (ast.get_docstring(tree) or "").strip()
+    if mod_doc:
+        mod_attrs["docstring"] = mod_doc[:120]
+    if mod_fp:
+        mod_attrs["ast_fingerprint"] = mod_fp
+        mod_attrs["ast_shingles"] = mod_shingles
+
+    module_ev = evidence_id("python.ast.module", path, 1, line_count, module_qualified)
     evidence.append(
         {
             "id": module_ev,
             "kind": "declared",
             "method": "python.ast.module",
             "confidence": 1.0,
-            "source": {"artifact_id": artifact_id, "path": path, "start_line": 1, "end_line": max(1, len(source.splitlines()))},
+            "source": {"artifact_id": artifact_id, "path": path, "start_line": 1, "end_line": line_count},
             "tool": f"{PLUGIN_NAME}@{PLUGIN_VERSION}",
             "detail": module_qualified,
         }
@@ -493,9 +566,9 @@ def process_file(file_ref: dict[str, Any], source_bytes: bytes) -> dict[str, lis
             "visibility": visibility(module_qualified.rsplit(".", 1)[-1]),
             "public_surface": visibility(module_qualified.rsplit(".", 1)[-1]) == "public",
             "artifact_id": artifact_id,
-            "source": {"artifact_id": artifact_id, "path": path, "start_line": 1, "end_line": max(1, len(source.splitlines()))},
+            "source": {"artifact_id": artifact_id, "path": path, "start_line": 1, "end_line": line_count},
             "evidence_ids": [module_ev],
-            "attributes": {"docstring": ast.get_docstring(tree) or ""},
+            "attributes": mod_attrs,
         }
     )
     edges.append(
@@ -508,12 +581,12 @@ def process_file(file_ref: dict[str, Any], source_bytes: bytes) -> dict[str, lis
             "confidence": 1.0,
             "producer": PLUGIN_NAME,
             "evidence_ids": [module_ev],
-            "attributes": {},
         }
     )
 
-    ctx = Context(path, artifact_id, module_id, module_qualified, nodes, edges, evidence, diagnostics)
+    ctx = Context(path, artifact_id, module_id, module_qualified, nodes, edges, evidence, diagnostics, module_evidence_id=module_ev, compact=compact)
     Extractor(ctx).visit(tree)
+    del tree
     return {"nodes": nodes, "edges": edges, "evidence": evidence, "diagnostics": diagnostics}
 
 
@@ -537,12 +610,15 @@ def main() -> int:
         if not isinstance(file_ref, dict):
             raise ValueError("plugin file reference must be an object")
         canonical_file_path(file_ref.get("path"))
+    compact_mode = bool(request.get("compact", False))
     result: dict[str, list[dict[str, Any]]] = {"nodes": [], "edges": [], "evidence": [], "diagnostics": []}
     for file_ref in sorted(file_refs, key=lambda item: item["path"]):
         source = read_verified_source(root, file_ref)
         if file_ref.get("language") != "python":
+            del source
             continue
-        fragment = process_file(file_ref, source)
+        fragment = process_file(file_ref, source, compact=compact_mode)
+        del source
         for key in result:
             result[key].extend(fragment[key])
     final_root_info = root_path.lstat()

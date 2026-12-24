@@ -322,6 +322,16 @@ func TestMCPServerConcurrentReadSafety(t *testing.T) {
 		{"tools/call", `{"name":"rkc.neighborhood","arguments":{"node":"a"}}`},
 		{"tools/call", `{"name":"rkc.audit","arguments":{"max_loc":500,"limit":20}}`},
 	}
+	// Verify rkc.audit returns near_duplicate_clusters and symbol_overlap_clusters fields.
+	auditRes, rpcErr := s.handle(context.Background(), "tools/call", json.RawMessage(`{"name":"rkc.audit","arguments":{"max_loc":500,"limit":20}}`))
+	if rpcErr != nil {
+		t.Fatalf("rkc.audit rpcErr = %+v", rpcErr)
+	}
+	resMap, _ := auditRes.(map[string]any)
+	rawAudit, _ := json.Marshal(resMap["structuredContent"])
+	if !strings.Contains(string(rawAudit), `"near_duplicate_clusters"`) || !strings.Contains(string(rawAudit), `"symbol_overlap_clusters"`) {
+		t.Fatalf("rkc.audit missing near-duplicate/symbol-overlap fields: %s", string(rawAudit))
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		for _, item := range methods {

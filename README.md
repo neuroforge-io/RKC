@@ -94,6 +94,27 @@ rkc context --dir ./my-project/.rkc --format markdown "How does authentication w
 rkc capabilities
 ```
 
+Use [declaration lookup and evidence briefs](docs/EVIDENCE_BRIEFS.md) to
+resolve batches of function names or publish selected Markdown with checked
+numbers and a source register.
+
+```sh
+rkc locate --dir ./my-project/.rkc --language go Open Close
+rkc brief --help
+```
+
+Use `rkc scan --python-sharded .` for bounded Python AST batches on a
+supported Linux worker. The default preserves method, test and call coverage
+at every repository size. Opting into `--python-compact` omits those details,
+private functions and standard library imports. Use its output for inventory
+only. Neither profile establishes runtime reachability.
+
+For a stable local tree, `workspace sync` and `workspace watch` accept
+`--no-source-capture`. An in-place refresh rejects source changes and retains
+the previous generation. The optional `--no-cache` and `--no-prune` flags
+control cache reuse and generation retention for the invocation.
+
+
 Serve an existing atlas through the local read API:
 
 ```sh

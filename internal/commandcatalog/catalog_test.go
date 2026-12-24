@@ -7,8 +7,8 @@ import (
 
 func TestCommandsAreUniqueValidAndIndependentlyOwned(t *testing.T) {
 	commands := Commands(Context{})
-	if len(commands) != 30 {
-		t.Fatalf("command count = %d, want 30", len(commands))
+	if len(commands) != 32 {
+		t.Fatalf("command count = %d, want 32", len(commands))
 	}
 	seen := make(map[string]bool, len(commands))
 	for _, command := range commands {
@@ -36,6 +36,8 @@ func TestCommandsAreUniqueValidAndIndependentlyOwned(t *testing.T) {
 		"scan":       {"--no-python", "--out", ".rkc", "--state-dir", ".rkc-state", "."},
 		"check":      {"--coverage", ".rkc/coverage.json"},
 		"query":      {"--dir", ".rkc", "resource guard"},
+		"brief":      {"--help"},
+		"locate":     {"--dir", ".rkc", "main"},
 		"audit":      {"--dir", ".rkc", "--max-loc", "500"},
 		"synthesize": {"--packet-only=true", "--dir", ".rkc", "--query", "How does this repository work?"},
 		"flow":       {"report", "--dir", ".rkc"},

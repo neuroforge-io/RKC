@@ -52,6 +52,19 @@ func SensitiveLiterals(data []byte, findings []Finding) []string {
 // literals never rewrite unrelated identities or prose. This runs before
 // validation, search indexing, or any export.
 func SanitizeBundle(bundle *rkcmodel.Bundle, literals []string) int {
+	return sanitizeBundle(bundle, literals, nil)
+}
+
+// SanitizeBundleWithInventory requires an unambiguous binding to the original
+// scanner observation before preserving an artifact digest during plugin merge.
+func SanitizeBundleWithInventory(bundle *rkcmodel.Bundle, literals []string, inventory []rkcmodel.Artifact) int {
+	if bundle == nil {
+		return 0
+	}
+	return sanitizeBundle(bundle, literals, protectedCanonicalStrings(bundle, inventory))
+}
+
+func sanitizeBundle(bundle *rkcmodel.Bundle, literals []string, protected map[*string]struct{}) int {
 	if bundle == nil {
 		return 0
 	}
@@ -74,22 +87,64 @@ func SanitizeBundle(bundle *rkcmodel.Bundle, literals []string) int {
 		return len(clean[i]) > len(clean[j])
 	})
 	redactions := 0
-	redactReflect(reflect.ValueOf(bundle), clean, &redactions)
+	redactValue(reflect.ValueOf(bundle), clean, &redactions, true, protected)
 	return redactions
 }
 
-func redactReflect(value reflect.Value, literals []string, redactions *int) {
-	redactValue(value, literals, redactions, true)
+// protectedCanonicalStrings marks only exactly
+// inventory-bound artifact digests. Pointer identity keeps an equal credential
+// value in an attribute or document fully subject to normal redaction.
+func protectedCanonicalStrings(bundle *rkcmodel.Bundle, inventory []rkcmodel.Artifact) map[*string]struct{} {
+	protected := make(map[*string]struct{})
+	observed := make(map[string]rkcmodel.Artifact, len(inventory))
+	ambiguous := make(map[string]bool)
+	for _, artifact := range inventory {
+		if artifact.ID == "" || ambiguous[artifact.ID] {
+			continue
+		}
+		if _, duplicate := observed[artifact.ID]; duplicate {
+			delete(observed, artifact.ID)
+			ambiguous[artifact.ID] = true
+			continue
+		}
+		observed[artifact.ID] = artifact
+	}
+	occurrences := make(map[string]int, len(bundle.Artifacts))
+	for _, artifact := range bundle.Artifacts {
+		occurrences[artifact.ID]++
+	}
+	for i := range bundle.Artifacts {
+		artifact := &bundle.Artifacts[i]
+		source, ok := observed[artifact.ID]
+		if !ok || occurrences[artifact.ID] != 1 ||
+			artifact.Path == "" || artifact.Path != source.Path ||
+			artifact.Kind != source.Kind || !rkcmodel.IsKnownArtifactKind(artifact.Kind) ||
+			artifact.SizeBytes < 0 || artifact.SizeBytes != source.SizeBytes ||
+			artifact.SHA256 != source.SHA256 ||
+			len(artifact.SHA256) != 64 ||
+			strings.Trim(artifact.SHA256, "0123456789abcdef") != "" {
+			continue
+		}
+		protected[&artifact.SHA256] = struct{}{}
+		if artifact.ContentID == "sha256:"+artifact.SHA256 {
+			protected[&artifact.ContentID] = struct{}{}
+		}
+	}
+	return protected
 }
 
-func redactValue(value reflect.Value, literals []string, redactions *int, structural bool) {
+func redactReflect(value reflect.Value, literals []string, redactions *int) {
+	redactValue(value, literals, redactions, true, nil)
+}
+
+func redactValue(value reflect.Value, literals []string, redactions *int, structural bool, protected map[*string]struct{}) {
 	if !value.IsValid() {
 		return
 	}
 	switch value.Kind() {
 	case reflect.Pointer:
 		if !value.IsNil() {
-			redactValue(value.Elem(), literals, redactions, structural)
+			redactValue(value.Elem(), literals, redactions, structural, protected)
 		}
 	case reflect.Interface:
 		if value.IsNil() {
@@ -97,7 +152,7 @@ func redactValue(value reflect.Value, literals []string, redactions *int, struct
 		}
 		copyValue := reflect.New(value.Elem().Type()).Elem()
 		copyValue.Set(value.Elem())
-		redactValue(copyValue, literals, redactions, structural)
+		redactValue(copyValue, literals, redactions, false, nil)
 		if value.CanSet() {
 			value.Set(copyValue)
 		}
@@ -108,9 +163,14 @@ func redactValue(value reflect.Value, literals []string, redactions *int, struct
 			if field.CanSet() {
 				if structural && field.Kind() == reflect.String &&
 					preserveStructuralString(owner, owner.Field(index).Name, field.String()) {
+					if protected != nil && owner == artifactStruct && (owner.Field(index).Name == "SHA256" || owner.Field(index).Name == "ContentID") {
+						if _, bound := protected[field.Addr().Interface().(*string)]; !bound {
+							redactValue(field, literals, redactions, false, nil)
+						}
+					}
 					continue
 				}
-				redactValue(field, literals, redactions, structural)
+				redactValue(field, literals, redactions, structural, protected)
 			}
 		}
 	case reflect.Slice:
@@ -118,11 +178,11 @@ func redactValue(value reflect.Value, literals []string, redactions *int, struct
 			return
 		}
 		for index := 0; index < value.Len(); index++ {
-			redactValue(value.Index(index), literals, redactions, structural)
+			redactValue(value.Index(index), literals, redactions, structural, protected)
 		}
 	case reflect.Array:
 		for index := 0; index < value.Len(); index++ {
-			redactValue(value.Index(index), literals, redactions, structural)
+			redactValue(value.Index(index), literals, redactions, structural, protected)
 		}
 	case reflect.Map:
 		if value.IsNil() {
@@ -140,7 +200,7 @@ func redactValue(value reflect.Value, literals []string, redactions *int, struct
 			}
 			// Attributes and other open maps are payload, including any typed
 			// structs nested inside them. Their keys cannot confer provenance.
-			redactValue(copyValue, literals, redactions, false)
+			redactValue(copyValue, literals, redactions, false, nil)
 			key := uniqueMapKey(rebuilt, entry.sanitizedKey)
 			rebuilt.SetMapIndex(key, copyValue)
 		}
@@ -188,6 +248,13 @@ func isCredentialValueKey(name string) bool {
 // credential-like key supplies the missing context, without turning that value
 // into a substring replacement rule for every other field in the repository.
 func redactCredentialMapString(value reflect.Value, redactions *int) {
+	if value.Kind() == reflect.Pointer {
+		if !value.IsNil() {
+			redactCredentialMapString(value.Elem(), redactions)
+		}
+		return
+	}
+
 	if value.Kind() == reflect.Interface && !value.IsNil() {
 		copyValue := reflect.New(value.Elem().Type()).Elem()
 		copyValue.Set(value.Elem())

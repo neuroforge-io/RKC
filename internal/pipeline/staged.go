@@ -10,6 +10,7 @@ import (
 	"github.com/neuroforge-io/RKC/internal/runtime"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -207,7 +208,8 @@ func (state *stagedScanState) stages() []scheduler.Stage {
 			"plugin_lock_digest": state.opts.PluginLockDigest,
 		}, isGoCacheInput, state.runGoSyntax),
 		state.analysisStage("json-schema", []string{"normalize"}, map[string]any{
-			"enabled": !state.opts.DisableFrameworks && !state.opts.DisableJSONSchema,
+			"enabled":        !state.opts.DisableFrameworks && !state.opts.DisableJSONSchema,
+			"plugin_version": jsonschema.PluginVersion,
 		}, func(file pluginapi.FileRef) bool {
 			return file.Language == "json"
 		}, state.runJSONSchema),
@@ -232,6 +234,7 @@ func (state *stagedScanState) stages() []scheduler.Stage {
 		state.analysisStage("python-syntax", []string{"normalize"}, map[string]any{
 			"enabled":              !state.opts.DisablePlugins && !state.opts.DisablePythonAST,
 			"plugin_sha256":        state.opts.PythonPluginSHA256,
+			"compact":              state.opts.PythonCompact,
 			"plugin_lock_digest":   state.opts.PluginLockDigest,
 			"toolchain_digest":     state.opts.ToolchainDigest,
 			"timeout_nanoseconds":  state.opts.PluginTimeout.Nanoseconds(),
@@ -544,7 +547,7 @@ func (state *stagedScanState) runInventory(ctx context.Context) (scheduler.Resul
 			"scip_semantic":        len(state.scipInputs) > 0,
 		},
 		Metadata: metadata,
-	}, Artifacts: inv.Artifacts, Diagnostics: inv.Diagnostics}
+	}, Artifacts: detachedInventoryArtifacts(inv.Artifacts), Diagnostics: inv.Diagnostics}
 	state.bundle.Nodes = append(state.bundle.Nodes, rkcmodel.Node{
 		ID: repositoryID, LogicalID: repositoryID, Kind: "repository",
 		Name: rootName, QualifiedName: repositoryIdentity, Visibility: "repository",
@@ -578,7 +581,7 @@ func (state *stagedScanState) runInventory(ctx context.Context) (scheduler.Resul
 }
 
 func (state *stagedScanState) runNormalize(context.Context) (scheduler.Result, error) {
-	values, identities, err := collectSensitiveLiteralsAndIdentity(state.root, state.files)
+	values, identities, err := collectSensitiveLiteralsAndIdentityWithOptions(state.root, state.files, !state.opts.DisableSecretScan)
 	if err != nil {
 		return scheduler.Result{}, err
 	}
@@ -606,11 +609,12 @@ func (state *stagedScanState) runPythonSyntax(ctx context.Context) (scheduler.Re
 			SHA256: file.SHA256, SizeBytes: file.SizeBytes,
 		})
 	}
-	fragment, runErr := plugin.RunPython(ctx, plugin.Request{
+	fragment, runErr := plugin.RunPythonSharded(ctx, plugin.Request{
 		SchemaVersion: rkcmodel.SchemaVersion,
 		SnapshotID:    state.bundle.Snapshot.ID,
 		Root:          state.root,
 		Files:         legacy,
+		Compact:       state.opts.PythonCompact,
 	}, plugin.PythonOptions{
 		Interpreter: state.opts.PythonInterpreter, Script: state.opts.PythonPlugin,
 		Timeout: state.opts.PluginTimeout, MaxOutputBytes: state.opts.PluginMaxOutput,
@@ -619,7 +623,7 @@ func (state *stagedScanState) runPythonSyntax(ctx context.Context) (scheduler.Re
 		RequireSandbox: state.opts.PluginSandboxRequired, DenyNetwork: state.opts.PluginDenyNetwork,
 		DenyProcessSpawn: state.opts.PluginDenyProcessSpawn, Builtin: state.opts.PythonPluginBuiltin,
 		ExpectedScriptSHA256: state.opts.PythonPluginSHA256,
-	})
+	}, plugin.DefaultPythonShardSize)
 	if runErr != nil {
 		diagnostic := adapterError("RKC-PY-2001", "rkc.python-ast", runErr)
 		if state.opts.FailClosedOnPluginError {
@@ -775,8 +779,10 @@ func (state *stagedScanState) runMerge(ctx context.Context) (scheduler.Result, e
 	for _, stageID := range fragmentMergeOrder {
 		if fragment, ok := state.fragments[stageID]; ok {
 			mergeFragment(&state.bundle, fragment)
+			delete(state.fragments, stageID)
 		}
 	}
+	goruntime.GC()
 	for i := range state.bundle.Artifacts {
 		if _, ok := state.parsed[state.bundle.Artifacts[i].ID]; ok &&
 			state.bundle.Artifacts[i].Status == "text" {
@@ -791,7 +797,7 @@ func (state *stagedScanState) runMerge(ctx context.Context) (scheduler.Result, e
 func (state *stagedScanState) runResolve(context.Context) (scheduler.Result, error) {
 	resolveHeuristicEdges(&state.bundle)
 	dedupeBundle(&state.bundle)
-	sanitizeCanonicalBundle(&state.bundle, state.secretLiterals)
+	sanitizeCanonicalBundle(&state.bundle, state.secretLiterals, state.inventory.Artifacts)
 	return state.bundleResult("resolve"), nil
 }
 
@@ -898,12 +904,31 @@ func (state *stagedScanState) runValidate(ctx context.Context) (scheduler.Result
 			}
 		}
 		return scheduler.Result{}, fmt.Errorf(
-			"canonical bundle validation failed with %d error diagnostic(s) (codes: %s)",
+			"canonical bundle validation failed with %d error diagnostic(s) (codes: %s) (redacted metadata: %s)",
 			errorCount,
 			validationErrorCodeSummary(report.Diagnostics, 8),
+			validationMetadataRedactionSummary(state.bundle),
 		)
 	}
 	return state.bundleResult("validate"), nil
+}
+
+// validationMetadataRedactionSummary exposes only aggregate marker counts.
+// Do not include invalid values, names, paths, identifiers, or literal material
+// in failures: these fields may have originated in sensitive source text.
+func validationMetadataRedactionSummary(bundle rkcmodel.Bundle) string {
+	artifactDigests, nodeKinds := 0, 0
+	for _, artifact := range bundle.Artifacts {
+		if strings.Contains(artifact.SHA256, "[REDACTED]") {
+			artifactDigests++
+		}
+	}
+	for _, node := range bundle.Nodes {
+		if strings.Contains(node.Kind, "[REDACTED]") {
+			nodeKinds++
+		}
+	}
+	return fmt.Sprintf("artifact_sha256=%d,node_kind=%d", artifactDigests, nodeKinds)
 }
 
 func validationErrorCodeSummary(diagnostics []rkcmodel.Diagnostic, limit int) string {
