@@ -4,6 +4,7 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"errors"
 	"go/ast"
 	"go/parser"
+	"go/token"
 	"regexp"
 	"sort"
 	"strconv"
@@ -139,11 +141,15 @@ func ScanContext(ctx context.Context, data []byte) ([]Finding, error) {
 			continue
 		}
 		key := string(data[match[2]:match[3]])
-		if isPlaceholder(value) || looksLikeReference(value) || isUnquotedSourceReference(data, start, value) {
+		if isPlaceholder(value) || looksLikeReference(value) {
+			continue
+		}
+		width, reference := assignmentEvidence(data, start, end, value)
+		if reference {
 			continue
 		}
 		confidence := 0.86
-		if len(value) >= 20 {
+		if width >= 20 {
 			confidence = 0.92
 		}
 		findings = append(findings, makeIndexedFinding(start, end, "secret_assignment", confidence, key))
@@ -269,14 +275,31 @@ func isReferenceCall(value string) bool {
 	return reference
 }
 
-// Known configuration objects in source expressions refer to a value held
-// elsewhere. Keep quoted lookalikes eligible for detection: a literal is still
-// credential material even when it happens to look like a property path.
-func isUnquotedSourceReference(data []byte, start int, value string) bool {
-	if start <= 0 || start > len(data) || data[start-1] == '\'' || data[start-1] == '"' {
-		return false
+// A complete call with a single symbolic label is ambiguous. Score the literal
+// without counting the callee's spelling, but retain the entire source span for
+// review and masking. Only reference-only expressions can suppress a finding.
+func assignmentEvidence(data []byte, start, end int, value string) (width int, reference bool) {
+	if start <= 0 || start > len(data) || isQuote(data[start-1]) {
+		return len(value), false
 	}
-	return sourceReferencePattern.MatchString(strings.TrimRight(value, ")")) || isReferenceCall(value)
+	if sourceReferencePattern.MatchString(strings.TrimRight(value, ")")) {
+		return 0, true
+	}
+	if len(value) > 512 || !strings.HasSuffix(value, ")") {
+		return len(value), false
+	}
+	callee, args, ok := strings.Cut(value[:len(value)-1], "(")
+	tail := bytes.TrimLeft(data[end:], " \t\f")
+	if ok && (len(tail) == 0 || strings.ContainsRune(",;#)]}\n\r", rune(tail[0]))) {
+		arg := strings.TrimSpace(args)
+		if len(arg) >= 2 && isQuote(arg[0]) && arg[len(arg)-1] == arg[0] {
+			label := arg[1 : len(arg)-1]
+			if token.IsIdentifier(label) && isCredentialMetadata("name", label) && isReferenceCall(callee+"()") {
+				return len(label), false
+			}
+		}
+	}
+	return len(value), isReferenceCall(value)
 }
 
 func isTypedParameterAnnotation(data []byte, keyStart, keyEnd, valueStart int) bool {

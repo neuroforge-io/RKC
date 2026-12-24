@@ -149,6 +149,51 @@ func TestAssignmentExpressionsRequireCompleteSourceEvidence(t *testing.T) {
 	}
 }
 
+func TestCallLabelsUseLiteralEvidenceAndKeepAssignmentRedacted(t *testing.T) {
+	t.Parallel()
+	prefix := "api" + "_key = "
+	for _, tc := range []struct{ callee, label, quote string }{
+		{"generate_api_key", "audio_client", "\""},
+		{"registry.factory.issue", "WORKSHOP_USER", "'"},
+		{"issue", "report_reader", "\""},
+	} {
+		literal := tc.quote + tc.label + tc.quote
+		expr := tc.callee + "(" + literal + ")"
+		data := []byte(prefix + expr + "  # keep")
+		direct, got := Scan([]byte(prefix+literal)), Scan(data)
+		if len(got) != 1 || len(direct) != 1 || got[0].Confidence >= .90 || got[0].Confidence != direct[0].Confidence {
+			t.Fatal("call syntax inflated the confidence of a symbolic argument or suppressed its review")
+		}
+		want := prefix + strings.Repeat("*", len(expr)) + "  # keep"
+		if got[0].Kind != "secret_assignment" || string(Redact(data, got)) != want {
+			t.Fatal("call lost its source range or was not completely masked")
+		}
+	}
+}
+
+func TestCallLabelsDoNotDowngradeAmbiguousOrCredentialBearingAssignments(t *testing.T) {
+	t.Parallel()
+	prefix := "client" + "_secret = "
+	for _, expr := range []string{
+		`generate_api_key("audio_client7")`,
+		`generate_api_key("audio-client")`,
+		`generate_api_key("AudioClient")`,
+		`generate_api_key("audio_client", ref)`,
+		`generate_api_key("audio" + "_client")`,
+		`generate_api_key("audio_client"`,
+		`generate_api_key("audio_client") + tail`,
+		`generate_api_key("a_long_identifier_like_payload")`,
+		`"generate_api_key('audio_client')"`,
+		`"a_long_identifier_like_payload"`,
+	} {
+		data := []byte(prefix + expr)
+		got := Scan(data)
+		if len(got) != 1 || got[0].Confidence < .90 || bytes.Contains(Redact(data, got), []byte("audio")) {
+			t.Fatal("ambiguous or credential-bearing assignment lost high-confidence review")
+		}
+	}
+}
+
 func TestSplitAssignmentsRetainCompleteSourceSpans(t *testing.T) {
 	t.Parallel()
 	left, right := "Q7a-", "xPp0.mrf2+6DqkL9Wg"
