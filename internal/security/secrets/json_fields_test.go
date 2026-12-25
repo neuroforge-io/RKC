@@ -149,6 +149,63 @@ func TestAssignmentExpressionsRequireCompleteSourceEvidence(t *testing.T) {
 	}
 }
 
+func TestUnpackedAndForwardedCredentialReferences(t *testing.T) {
+	t.Parallel()
+	key := "private" + "_key"
+	prefix := "owner, separator, " + key + " = "
+	unpack := "record[3:].partition(\":\")"
+	for _, src := range []string{
+		prefix + unpack,
+		"first, " + key + " = line.split('|')",
+		"result = provider.configure(\n    cert=cert,\n    " + key + "=local_" + key + ",\n)",
+		"load(" + key + "=" + key + ")",
+	} {
+		if got := Scan([]byte(src)); len(got) != 0 {
+			t.Fatalf("computed source reported as a credential: %+v", got)
+		}
+	}
+	for _, src := range []string{
+		key + " = " + unpack,
+		prefix + "'" + unpack + "'",
+		prefix + "record[3:].partition(\"embedded-value-12345\")",
+		prefix + "record[\"embedded-value-12345\":].split('|')",
+		prefix + unpack + " + other",
+		key + "=local_" + key + ",",
+		"load(" + key + "='local_" + key + "')",
+		"load(" + key + "=local_value_12345)",
+	} {
+		data := []byte(src)
+		got := Scan(data)
+		if len(got) != 1 || bytes.Equal(Redact(data, got), data) {
+			t.Fatalf("literal or ambiguous assignment escaped review: %+v", got)
+		}
+	}
+}
+
+func TestConditionalSourceLabelsStayMaskedWithoutDemotingJSON(t *testing.T) {
+	t.Parallel()
+	key, label := "credential_source", "environment"
+	pair := quotedJSONFixturePair(key, label)
+	tail := " if enabled else None,"
+	body := []byte(pair + tail)
+	got := Scan(body)
+	if len(got) != 1 || got[0].Confidence >= .90 || bytes.Contains(Redact(body, got), []byte(label)) {
+		t.Fatal("conditional source descriptor lost masking or retained JSON confidence")
+	}
+	for _, src := range []string{
+		"{" + pair + "}", pair + " if enabled else user_input,",
+		quotedJSONFixturePair("credential", label) + tail,
+		quotedJSONFixturePair(key, "different-value-189") + tail,
+		quotedJSONFixturePair(key, "a_long_identifier_like_payload") + tail,
+		pair + " + \"other\"" + tail,
+	} {
+		got := Scan([]byte(src))
+		if len(got) != 1 || got[0].Confidence < .90 {
+			t.Fatalf("credential-bearing field lost high-confidence review: %+v", got)
+		}
+	}
+}
+
 func TestCallLabelsUseLiteralEvidenceAndKeepAssignmentRedacted(t *testing.T) {
 	t.Parallel()
 	prefix := "api" + "_key = "

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Finding describes one heuristic match without retaining the matched value.
@@ -144,15 +145,11 @@ func ScanContext(ctx context.Context, data []byte) ([]Finding, error) {
 		if isPlaceholder(value) || looksLikeReference(value) {
 			continue
 		}
-		width, reference := assignmentEvidence(data, start, end, value)
+		width, reference := assignmentEvidence(data, match[2], key, start, end, value)
 		if reference {
 			continue
 		}
-		confidence := 0.86
-		if width >= 20 {
-			confidence = 0.92
-		}
-		findings = append(findings, makeIndexedFinding(start, end, "secret_assignment", confidence, key))
+		findings = append(findings, makeIndexedFinding(start, end, "secret_assignment", assignmentConfidence(width), key))
 	}
 	for _, match := range jsonStringFieldPattern.FindAllSubmatchIndex(data, -1) {
 		if err := ctx.Err(); err != nil {
@@ -171,13 +168,39 @@ func ScanContext(ctx context.Context, data []byte) ([]Finding, error) {
 			value = joined
 		}
 		if value != "" && !isCredentialMetadata(qualifier, value) && !isPlaceholder(value) && !looksLikeReference(value) {
-			findings = append(findings, makeIndexedFinding(start, end, "json_secret_field", .9, key))
+			confidence := 0.90
+			// A conditional source descriptor is an expression, not a JSON
+			// credential pair. Keep the literal fully masked and reviewable.
+			if qualifier == "source" && end == match[5] && value == string(data[start:end]) &&
+				token.IsIdentifier(value) && isCredentialMetadata("kind", value) && conditionalLabel(data[end+1:]) {
+				confidence = assignmentConfidence(len(value))
+			}
+			findings = append(findings, makeIndexedFinding(start, end, "json_secret_field", confidence, key))
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return mergeFindings(findings), nil
+}
+
+func assignmentConfidence(width int) float64 {
+	if width >= 20 {
+		return 0.92
+	}
+	return 0.86
+}
+
+func conditionalLabel(tail []byte) bool {
+	// Only a complete optional field with a simple condition and null alternative.
+	tail = tail[:min(len(tail), 512)]
+	end := bytes.IndexAny(tail, ",}\r\n")
+	if end < 0 || tail[end] == '\r' || tail[end] == '\n' {
+		return false
+	}
+	parts := strings.Fields(string(tail[:end]))
+	return len(parts) == 4 && parts[0] == "if" && token.IsIdentifier(parts[1]) &&
+		parts[2] == "else" && parts[3] == "None"
 }
 
 // Assignment boundaries come from the source, not from credential-shaped
@@ -278,20 +301,41 @@ func isReferenceCall(value string) bool {
 // A complete call with a single symbolic label is ambiguous. Score the literal
 // without counting the callee's spelling, but retain the entire source span for
 // review and masking. Only reference-only expressions can suppress a finding.
-func assignmentEvidence(data []byte, start, end int, value string) (width int, reference bool) {
+func assignmentEvidence(data []byte, keyStart int, key string, start, end int, value string) (width int, reference bool) {
 	if start <= 0 || start > len(data) || isQuote(data[start-1]) {
 		return len(value), false
 	}
 	if sourceReferencePattern.MatchString(strings.TrimRight(value, ")")) {
 		return 0, true
 	}
+	tail := bytes.TrimLeft(data[end:], " \t\f")
+	prefix := data[max(0, keyStart-512):keyStart]
+	equals := bytes.Equal(bytes.TrimSpace(data[keyStart+len(key):start]), []byte("="))
+	if equals && len(tail) > 0 && (tail[0] == ',' || tail[0] == ')') && token.IsIdentifier(value) &&
+		(value == key || strings.HasSuffix(value, "_"+key)) && isCredentialMetadata("name", value) {
+		// Forwarding a named argument requires call syntax. A bare assignment
+		// or the same bytes inside quotes remain possible literal credentials.
+		open := bytes.LastIndexByte(prefix, '(')
+		if open > 0 && open > bytes.LastIndexByte(prefix, ')') {
+			head := bytes.Fields(prefix[:open])
+			args := bytes.TrimSpace(prefix[open+1:])
+			if len(head) > 0 && (len(args) == 0 || args[len(args)-1] == ',') &&
+				isReferenceCall(string(head[len(head)-1])+"()") {
+				return 0, true
+			}
+		}
+	}
 	if len(value) > 512 || !strings.HasSuffix(value, ")") {
 		return len(value), false
 	}
 	callee, args, ok := strings.Cut(value[:len(value)-1], "(")
-	tail := bytes.TrimLeft(data[end:], " \t\f")
 	if ok && (len(tail) == 0 || strings.ContainsRune(",;#)]}\n\r", rune(tail[0]))) {
 		arg := strings.TrimSpace(args)
+		if equals && len(arg) == 3 && isQuote(arg[0]) && arg[2] == arg[0] &&
+			(unicode.IsPunct(rune(arg[1])) || unicode.IsSymbol(rune(arg[1]))) &&
+			unpackedSource(prefix, callee) {
+			return 0, true
+		}
 		if len(arg) >= 2 && isQuote(arg[0]) && arg[len(arg)-1] == arg[0] {
 			label := arg[1 : len(arg)-1]
 			if token.IsIdentifier(label) && isCredentialMetadata("name", label) && isReferenceCall(callee+"()") {
@@ -300,6 +344,39 @@ func assignmentEvidence(data []byte, start, end int, value string) (width int, r
 		}
 	}
 	return len(value), isReferenceCall(value)
+}
+
+// A sequence unpacked from a referenced value with a single punctuation
+// separator contains no credential literal. Check both sides of the assignment.
+func unpackedSource(prefix []byte, callee string) bool {
+	line := strings.TrimSpace(string(prefix[bytes.LastIndexAny(prefix, "\r\n")+1:]))
+	left, ok := strings.CutSuffix(line, ",")
+	if !ok {
+		return false
+	}
+	for _, name := range strings.Split(left, ",") {
+		if !token.IsIdentifier(strings.TrimSpace(name)) {
+			return false
+		}
+	}
+	expr, err := parser.ParseExpr(callee)
+	method, ok := expr.(*ast.SelectorExpr)
+	if err != nil || !ok {
+		return false
+	}
+	source := method.X
+	if slice, ok := source.(*ast.SliceExpr); ok {
+		for _, bound := range []ast.Expr{slice.Low, slice.High, slice.Max} {
+			if bound != nil {
+				if index, ok := bound.(*ast.BasicLit); !ok || index.Kind != token.INT {
+					return false
+				}
+			}
+		}
+		source = slice.X
+	}
+	_, ok = source.(*ast.Ident)
+	return ok
 }
 
 func isTypedParameterAnnotation(data []byte, keyStart, keyEnd, valueStart int) bool {
